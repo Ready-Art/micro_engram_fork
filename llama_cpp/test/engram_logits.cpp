@@ -50,8 +50,9 @@ struct runner {
     llama_context * ctx;
     int n_vocab;
     std::vector<float> out;
+    bool last_only = false; // ask for the last token's logits only (lets Gemma 4 prune KV-shared rows)
 
-    // decode toks[i] at pos0+i for seq; keep the logits of every token
+    // decode toks[i] at pos0+i for seq; keep the logits of every token (or of the last one)
     void run(const std::vector<llama_token> & toks, const std::vector<llama_seq_id> & seqs, const std::vector<llama_pos> & pos) {
         llama_batch b = llama_batch_init((int32_t) toks.size(), 0, 1);
         for (size_t i = 0; i < toks.size(); ++i) {
@@ -59,14 +60,14 @@ struct runner {
             b.pos[i]       = pos[i];
             b.n_seq_id[i]  = 1;
             b.seq_id[i][0] = seqs[i];
-            b.logits[i]    = 1;
+            b.logits[i]    = !last_only || i + 1 == toks.size();
         }
         b.n_tokens = (int32_t) toks.size();
         if (llama_decode(ctx, b) != 0) {
             fprintf(stderr, "llama_decode failed\n");
             exit(1);
         }
-        for (size_t i = 0; i < toks.size(); ++i) {
+        for (size_t i = last_only ? toks.size() - 1 : 0; i < toks.size(); ++i) {
             const float * l = llama_get_logits_ith(ctx, (int32_t) i);
             out.insert(out.end(), l, l + n_vocab);
         }
@@ -122,7 +123,8 @@ int main(int argc, char ** argv) {
 
     runner r{ctx, llama_vocab_n_tokens(llama_model_get_vocab(model)), {}};
 
-    if (mode == "full") {
+    if (mode == "full" || mode == "last") {
+        r.last_only = mode == "last";
         r.run_seq(toks, 0, toks.size(), 0);
     } else if (mode == "decode" || mode == "state") {
         r.run_seq(toks, 0, n_split, 0);

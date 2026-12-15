@@ -8,7 +8,9 @@ Builds a tiny random Gemma 4 (transformers) plus random engrams, converts it wit
 convert_hf_to_gguf.py (no tokenizer: token ids are fed directly), adds the engrams with
 gguf_add_engram.py, then compares llama.cpp logits with the reference (HF model +
 infer_engram.EngramRunner, the same code as training) for: one batch, small ubatches,
-prefill + token-by-token decode, two sequences in one batch, and a state save/restore.
+prefill + token-by-token decode, two sequences in one batch, and a state save/restore; plus a
+Gemma 4 with KV-shared layers and an engram on a shared layer, where llama.cpp prunes the rows to
+the outputs when only the last token's logits are asked for (driver mode "last").
 Run from the micro_engram repo root.
 
 Build first: apply llama_cpp/apply.sh to a llama.cpp checkout, build libllama on CPU
@@ -35,14 +37,15 @@ V, D, NL = 512, 64, 6
 LAYER_TYPES = ["sliding_attention"] * 5 + ["full_attention"]
 
 
-def make_model(out_dir):
+def make_model(out_dir, kv_shared=0, layer_types=None):
     from transformers import Gemma4ForCausalLM, Gemma4TextConfig
 
     cfg = Gemma4TextConfig(vocab_size=V, hidden_size=D, intermediate_size=128, num_hidden_layers=NL,
                            num_attention_heads=4, num_key_value_heads=2, head_dim=16, global_head_dim=32,
-                           layer_types=LAYER_TYPES, sliding_window=8, hidden_size_per_layer_input=0,
+                           layer_types=layer_types or LAYER_TYPES, sliding_window=8, hidden_size_per_layer_input=0,
                            vocab_size_per_layer_input=V, max_position_embeddings=1024,
-                           final_logit_softcapping=30.0, initializer_range=0.08)
+                           final_logit_softcapping=30.0, initializer_range=0.08,
+                           num_kv_shared_layers=kv_shared)
     cfg.architectures = ["Gemma4ForCausalLM"]
     torch.manual_seed(0)
     model = Gemma4ForCausalLM(cfg).float().eval()
@@ -238,6 +241,36 @@ def main():
                   llama_logits(args.driver, gguf_path, "state", 512, 13, seq_a, args.work), ref_a)
         two = llama_logits(args.driver, gguf_path, "two", 512, len(seq_a), seq_a + seq_b, args.work)
         check_ref(f"{label}: two sequences in one batch", two, np.concatenate([ref_a, ref_b]))
+
+    # Gemma 4 with KV-shared layers (E2B / E4B style): when only some tokens need logits, llama.cpp drops
+    # the other rows before the first KV-shared layer (inp_prune_ids). An engram on such a layer must take
+    # the matching rows of its memory. 2 of 6 layers shared -> layers 4 and 5 read layers 2 / 3's KV.
+    kv_dir = os.path.join(args.work, "tiny_hf_kvshared")
+    # llama.cpp reads a shared layer's KV from the last non-shared layer of its type: 4 (sliding) <- 2, 5 (full) <- 3
+    make_model(kv_dir, kv_shared=2, layer_types=["sliding_attention"] * 3 + ["full_attention", "sliding_attention",
+                                                                           "full_attention"])
+    kv_gguf = os.path.join(args.work, "tiny_kvshared.gguf")
+    convert(kv_dir, kv_gguf, args.llama_cpp)
+    label = "KV-shared layers, scalar_sqrt@1 + scalar@4 (a shared layer)"
+    edir = os.path.join(args.work, "engram_kvshared")
+    os.makedirs(edir, exist_ok=True)
+    engrams = [(1, make_engram(1, "scalar_sqrt")), (4, make_engram(4, "scalar"))]
+    save_engrams(engrams, edir)
+    gguf_path = os.path.join(args.work, "tiny_kvshared_engram.gguf")
+    run([sys.executable, os.path.join("llama_cpp", "gguf_add_engram.py"), "--gguf", kv_gguf, "--engram", edir,
+         "--out", gguf_path, "--dtype", "f32", "--force"], env=env)
+    model = Gemma4ForCausalLM.from_pretrained(kv_dir, dtype=torch.float32).eval()
+    ref_plain_kv = reference(model, None, seq_a)
+    ref_kv = reference(model, engrams, seq_a)
+    effect = float(np.abs(ref_kv[-1] - ref_plain_kv[-1]).max())
+    print(f"--- {label}: the engrams change the last logits by up to {effect:.2f}")
+    results.append((f"{label}: the engrams have a real effect", effect > 0.1))
+    check_ref(f"{label}: every token's logits (no pruning)",
+              llama_logits(args.driver, gguf_path, "full", 512, 0, seq_a, args.work), ref_kv)
+    check_ref(f"{label}: last token only (shared layers pruned to the output rows)",
+              llama_logits(args.driver, gguf_path, "last", 512, 0, seq_a, args.work), ref_kv[-1:])
+    check_ref(f"{label}: last token only, ubatch of 7",
+              llama_logits(args.driver, gguf_path, "last", 7, 0, seq_a, args.work), ref_kv[-1:])
 
     bad = sum(not ok for _, ok in results)
     print(f"\n{len(results) - bad} passed, {bad} failed")

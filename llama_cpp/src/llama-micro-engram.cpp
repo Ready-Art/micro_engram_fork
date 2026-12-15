@@ -279,7 +279,8 @@ ggml_tensor * llm_micro_engram_graph::inject(ggml_tensor * cur, int il, ggml_ten
 
     ggml_tensor * m = mem[ie];
     if (m->ne[1] != cur->ne[1]) {
-        // the layer works on pruned rows (outputs only)
+        // the layer works on a subset of the rows (the outputs, or Gemma 4's pruned KV-shared rows)
+        GGML_ASSERT(inp_out_ids != nullptr && inp_out_ids->ne[0] == cur->ne[1]);
         m = ggml_get_rows(ctx0, m, inp_out_ids);
     }
 
