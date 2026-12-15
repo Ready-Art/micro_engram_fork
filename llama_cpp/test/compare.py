@@ -171,11 +171,17 @@ def main():
     base_err = max(base_a, base_b)
     print(f"no engram: llama.cpp vs HF drift up to {base_err:.2e} (CPU kernel numerics, not the engram)")
 
+    # bf16 tables on CUDA: for larger batches llama.cpp multiplies bf16 weights in bf16 (cuBLAS), which also
+    # rounds the activations to bf16; the reference only rounds the weights. One bf16 step (2^-8) of the
+    # engram's effect is allowed on top (set per variant below; 0 for f32). Still far below the controls.
+    extra = {"bf16": 0.0}
+
     def check_ref(name, got, want):
         err = float(np.abs(got - want).max())
-        ok = err <= 3 * base_err + 1e-4
+        allowed = 3 * base_err + 1e-4 + extra["bf16"]
+        ok = err <= allowed
         results.append((name, ok))
-        print(f"[{'PASS' if ok else 'FAIL'}] {name}: max |diff| {err:.2e} (allowed {3 * base_err + 1e-4:.2e})")
+        print(f"[{'PASS' if ok else 'FAIL'}] {name}: max |diff| {err:.2e} (allowed {allowed:.2e})")
         return err
 
     variants = [
@@ -212,6 +218,7 @@ def main():
         effect = float(np.abs(ref_a - ref_plain).max())
         print(f"--- {label}: the engrams change the logits by up to {effect:.2f}")
         results.append((f"{label}: the engrams have a real effect", effect > 0.1))
+        extra["bf16"] = 2.0 ** -8 * effect if dtype == "bf16" else 0.0
 
         full_a = llama_logits(args.driver, gguf_path, "full", 512, 0, seq_a, args.work)
         full_b = llama_logits(args.driver, gguf_path, "full", 512, 0, seq_b, args.work)
@@ -225,7 +232,7 @@ def main():
             runner.reset()
             wrong = model(input_ids=torch.tensor([seq_a])).logits[0].float().numpy()
         bad_err = float(np.abs(full_a - wrong).max())
-        ok = bad_err > 3 * (3 * base_err + 1e-4)
+        ok = bad_err > 3 * (3 * base_err + 1e-4 + extra["bf16"])
         results.append((f"{label}: negative control (hashing without merging) is caught", ok))
         print(f"[{'PASS' if ok else 'FAIL'}] {label}: negative control (no token merging) max |diff| {bad_err:.2e} "
               f"vs {err:.2e} with the right hashing")
@@ -241,6 +248,8 @@ def main():
                   llama_logits(args.driver, gguf_path, "state", 512, 13, seq_a, args.work), ref_a)
         two = llama_logits(args.driver, gguf_path, "two", 512, len(seq_a), seq_a + seq_b, args.work)
         check_ref(f"{label}: two sequences in one batch", two, np.concatenate([ref_a, ref_b]))
+
+    extra["bf16"] = 0.0
 
     # Gemma 4 with KV-shared layers (E2B / E4B style): when only some tokens need logits, llama.cpp drops
     # the other rows before the first KV-shared layer (inp_prune_ids). An engram on such a layer must take
