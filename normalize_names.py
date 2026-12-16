@@ -24,7 +24,9 @@ the variants to the canonical spelling (tribe_tokens.json's names) where the mod
   - chat rows: assistant turns (content + reasoning_content) and system prompts. User turns are
     kept as typed: they are masked, and the model keeps seeing how people actually write the
     names, so it still understands "skywing" while only ever writing "SkyWing";
-  - completion rows ("text"): everything.
+  - completion rows ("text"): everything;
+  - DPO rows ({"prompt": [...], "chosen": ..., "rejected": ...}): the prompt like a chat, and BOTH answers
+    (content + reasoning_content), so the pair keeps differing only in what it was rejected for.
 Which variants:
   - tribes (SkyWing...): every case variant, plural included ("skywings" -> "SkyWings");
   - lore names: variants with a capital letter ("DarkStalker", "Six-claws"); all-lowercase ones
@@ -160,7 +162,30 @@ class Normalizer:
         return self.rx.sub(self._sub, s) if isinstance(s, str) and s else s
 
 
+def _fix_msgs(msgs, norm, roles=None):
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        role = next((m[k] for k in ROLE_KEYS if k in m), None)
+        if roles is None or role in roles:
+            for k in TEXT_KEYS:
+                if k in m:
+                    m[k] = norm.text(m[k])
+
+
 def fix_row(row, norm, roles):
+    if "chosen" in row or "rejected" in row:  # DPO: prompt like a chat, both answers fully
+        if isinstance(row.get("prompt"), list):
+            _fix_msgs(row["prompt"], norm, roles)
+        for side in ("chosen", "rejected"):
+            v = row.get(side)
+            if isinstance(v, list):
+                _fix_msgs(v, norm)
+            elif isinstance(v, dict):
+                _fix_msgs([v], norm)
+            elif isinstance(v, str):
+                row[side] = norm.text(v)
+        return row
     for key in CHAT_KEYS:
         msgs = row.get(key)
         if isinstance(msgs, list):
