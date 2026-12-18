@@ -162,6 +162,103 @@ elementwise work was ~30% of compute in the step profile.
   against fp32) and prints fwd+bwd timing. The interpreter truncates on bf16 stores, so the CPU
   bf16 bound is looser.
 
+## Vocab-parallel embed_tokens / lm_head (`qlora_port_vocab_parallel_head`, opt-in)
+
+Axolotl's FSDP2 loop shards the decoder layers, then the root. `embed_tokens` and `lm_head` land in
+the root unit, which stays gathered for the whole forward and backward. For Llama 3.3 70B that is
+2 × 128,256 × 8,192 bf16 = **4.2 GB whole on every GPU at the memory peak** (Ripple: 2.1 GB).
+
+With `qlora_port_vocab_parallel_head: true` (needs `fsdp_version: 2`; `micro_engram/axolotl_port/vocab_parallel.py`):
+- **Own FSDP units.** Just before Axolotl shards the root, `embed_tokens` and `lm_head` become FSDP
+  units of their own (`reshard_after_forward=True`, same mesh / mixed precision / offload). FSDP2
+  shards by rows, which is the vocab-parallel layout. Loading, including the staged 4-bit
+  distribution, fills them like any other parameter.
+- **Embedding:** gathered only around its own forward, at the start of the step when activations are
+  small.
+- **lm_head is never called, so never gathered.** A training forward with labels runs the base
+  model to its last hidden state, then the loss uses micro_engram's vocab-parallel cross-entropy
+  (`micro_engram/train/head.py`). Tokens go in chunks, logits only against this GPU's rows, small
+  all-reduces combine the results, and gradients are reduce-scattered back. Full logits and the full
+  head never exist. Each GPU's row shard is copied to the GPU once (frozen; ~0.35 GB for Llama 70B
+  on 6 GPUs).
+- **Same loss as the model's:** labels shifted per row, `-100` ignored, the final logit softcap if
+  the config has one, `sum / num_items_in_batch` or mean.
+- **Different token counts per rank** are padded to the same count, because every rank must run the
+  same chunks or NCCL deadlocks.
+- **Falls back to the model's forward** for eval, generation, requested logits, and a trainable
+  `lm_head`. Tied embeddings and non-1-D meshes (HSDP, CP) are not supported and are skipped with a
+  log line.
+- **Works on top of the other patches**, e.g. Ripple's varlen attention. CCE / Liger fused
+  cross-entropy are bypassed for the training loss and can stay enabled.
+
+Expected saving at the peak: the whole embed + lm_head minus one row shard, **~3.8 GB per GPU** for
+Llama 3.3 70B on 6 GPUs, ~1.8 GB for Ripple on 5.
+
+Startup log lines:
+- `[qlora_port] … vocab-parallel embed_tokens/lm_head (own FSDP units, loss in LlamaForCausalLM)`;
+- two `… is an FSDP unit of its own` lines per rank;
+- at the first step, `vocab-parallel loss active: <rows> of <V> vocab rows on this GPU`.
+
+Test: `python test_vocab_parallel.py` runs 3 CPU processes with real FSDP2 `fully_shard`:
+- a tiny untied Llama with an uneven vocab split and different token counts per rank;
+- one-chunk and multi-chunk runs;
+- with `RICURSIVE_MODEL_DIR`, also Ripple's model code with its patches.
+
+On every rank it checks that both are their own units, `lm_head` is never called, the loss equals
+the full-logits reference, and every gradient matches. Not testable here: Axolotl's staged 4-bit
+loading into the new units. The first GPU run shows it: the loss must still match without the
+switch.
+
+## Training base parameters next to the LoRA (`qlora_port_train_embeddings`, `qlora_port_train_value_res_lambda`, opt-in)
+
+Why: Ripple re-injects the frozen token embeddings into every layer's values (value residual: `v_proj`
+input = `(1−σ(λ))·e + σ(λ)·n`). In the pretrained model the embedding's share is high in layer 6 (1.0)
+and in many late layers (43–79, up to 0.93). Training `value_res_lambda` (80 scalars) lets each layer
+re-weight that blend, and training the embeddings lets `e` itself move.
+
+```yaml
+qlora_port_vocab_parallel_head: true        # needed in practice: shards the trainable embedding
+qlora_port_train_embeddings: true           # input embeddings, fp32, own FSDP unit
+qlora_port_train_value_res_lambda: true     # Ricursive only
+embedding_lr: 5e-6                          # Axolotl's embedding group: every param named *embed_tokens* or *lm_head*
+lr_groups:
+  - name: value_res
+    modules: [value_res_lambda]
+    lr: 1.0e-3                              # at the LoRA LR, λ would move ~0.04 over a whole run
+weight_decay: 0.0                           # decay would pull every blend toward 50/50 (the plugin warns)
+```
+
+How it works (`micro_engram/axolotl_port/trainable.py`):
+- **Unfrozen after PEFT** (`post_lora_load`), before FSDP wrapping.
+  - `value_res_lambda` takes the LoRA weights' dtype: FSDP2 refuses a unit whose trainable
+    parameters mix dtypes, and λ sits in the same decoder layer as the LoRA.
+  - The embedding becomes fp32. Updates of embedding size vanish in bf16.
+- **The trainable embedding is its own FSDP unit** with the vocab-parallel head. Each GPU holds
+  1/world of the fp32 table, gradient and Adam state: ~1.4 GB per GPU for Ripple on 6 GPUs, or CPU
+  RAM with `offload_params`. The bf16 table is only gathered around the embedding's forward and
+  backward (start and end of the step). `lm_head` stays frozen (the vocab-parallel loss needs that).
+- **Optimizer and LR are Axolotl's.** Adam state is in the normal optimizer checkpoint.
+- **Values:** PEFT's adapter checkpoint excludes base parameters, so a callback writes each rank's
+  local shards to every `checkpoint-N/micro_engram_base_params.rank*.{safetensors,json}`, and to
+  `output_dir` at the end. It loads them back when training resumes. The log says
+  `trainable base params: N restored from …`, or loudly that nothing was found.
+- **After merging the LoRA**, write the trained values into the merged model:
+  `python -m micro_engram.axolotl_port.trainable <output_dir or checkpoint-N> <merged model folder>`.
+  It rewrites only the shards that hold them, in the shards' dtype.
+
+Startup log: `trainable base params: N tensors (value_res_lambda x80, embed_tokens), dtype …`.
+
+Test: `python test_trainable_base.py`. It runs 3 CPU processes with real FSDP2 and PEFT LoRA on a
+tiny Llama (embeddings) and, with `RICURSIVE_MODEL_DIR`, Ripple's code (embeddings +
+`value_res_lambda`). Against a single-process reference, it checks:
+- the embedding is its own trainable unit, and `lm_head` is never called;
+- every gradient matches, and so do the values after an AdamW step;
+- save → fresh sharded model → load is exact;
+- `apply_base_params` writes the values into a saved model.
+
+Not testable here: Axolotl's staged 4-bit loading with the dtype changes (λ / embedding cast on
+rank 0 before wrapping). The first GPU run shows it.
+
 ## Use
 
 Install this repo in the Axolotl venv (`pip install -e /path/to/micro_engram`), then add to the
@@ -186,6 +283,8 @@ Every fix is on by default. Each key below turns one off:
 | `qlora_port_mask_cross_doc_targets` | true | 3 (minor) | In a packed row, the first token of each later document is no longer a target of the previous document's last token. In chat SFT that token is `<bos>` and already masked, so this is usually a no-op. |
 | `qlora_port_unmask_global_layers` | true | 2 | The model builds no full-attention mask in training. Axolotl's `sdpa_global_packed` then sends packed rows to the Triton kernel, or builds the block mask itself when the kernel is off or fails; one-document rows take SDPA causal. Kernel failures are logged once (Axolotl falls back silently). Sliding masks, generation and left-padded batches are passed through. |
 | `qlora_port_token_loss` | true | 3 | Undoes `AxolotlTrainer.__init__`'s `model_accepts_loss_kwargs = False` when the model class declares `accepts_loss_kwargs = True` (Axolotl's own Gemma 4 patch does). The loss becomes the per-token mean over the whole step (count all-gathered across ranks), not a mean of per-micro-batch means. Stock loss and CCE (`apply_lce`: sum, then divide by `num_items_in_batch`) both honor it. |
+| `qlora_port_average_tokens_across_devices` | **false** (opt-in) | 3 (across GPUs) | Axolotl (`core/builders/base.py`, since 2025-07) forces the Trainer's `average_tokens_across_devices` to False whatever the config says. So each GPU divides by its own trained-token count, and the GPUs' gradients are averaged with equal weight. This turns it back on after the trainer is built: the step gradient is the per-token mean over all GPUs (one small all-gather per step). The startup line `average_tokens_across_devices: {... 'after': True}` confirms it. `python test_avg_tokens.py` (2 CPU processes) checks the gradient against a single-process reference. |
+| `qlora_port_lr_epoch_decay` | unset (opt-in) | LR | Warmup (`warmup_ratio`/`warmup_steps`), then LR × this factor at the start of every epoch (e.g. `0.5`: 2e-5 → 1e-5 → 5e-6). Same schedule as `micro_engram.train`'s `micro_engram_lr_epoch_decay`, via Axolotl's `create_lr_scheduler` plugin hook. Replaces `lr_scheduler`; a non-constant `lr_scheduler` is logged as ignored. Startup line: `[qlora_port] LR schedule: warmup N steps, then x0.5 at the start of each epoch (steps [...])`. |
 | `qlora_port_fail_fast` | true | 6 | In multi-process runs, an uncaught error prints the traceback and VRAM, then calls `os._exit(1)`, so torchrun stops the other ranks. Without it, the run hangs in NCCL. |
 
 At startup, rank 0 logs one `[qlora_port] ...` line listing what was applied, then one

@@ -239,6 +239,49 @@ def token_normalized_loss(trainer):
     return info
 
 
+def average_tokens_across_devices(trainer):
+    """Turn ``trainer.args.average_tokens_across_devices`` back on. Axolotl (``core/builders/base.py``,
+    since 2025-07) forces it to False whatever the config says, so each GPU divides its loss by
+    its OWN trained-token count and the gradients of the GPUs are then averaged: a GPU with few
+    trained tokens weighs as much as one with many. With it on, the Trainer all-gathers the count
+    once per step and scales the loss by the number of processes, so the step gradient is the
+    per-token mean over all GPUs. Read by the Trainer at every step, so setting it after the
+    trainer is built works. Returns a dict for the log."""
+    args = trainer.args
+    before = bool(getattr(args, "average_tokens_across_devices", False))
+    if not before:
+        try:
+            args.average_tokens_across_devices = True
+        except Exception:  # noqa: BLE001 - a frozen dataclass
+            object.__setattr__(args, "average_tokens_across_devices", True)
+    return {"before": before, "after": bool(args.average_tokens_across_devices),
+            "processes": getattr(getattr(trainer, "accelerator", None), "num_processes", "?"),
+            "model_accepts_loss_kwargs": bool(getattr(trainer, "model_accepts_loss_kwargs", False))}
+
+
+# ----------------------------------------------------------------------------- LR: x factor per epoch
+def epoch_step_scheduler(optimizer, num_training_steps, warmup_steps, epochs, factor):
+    """Linear warmup from 0, then LR x ``factor ** epoch`` (epoch = step // steps_per_epoch, with
+    steps_per_epoch = num_training_steps / epochs). Same schedule as micro_engram.train's
+    ``micro_engram_lr_epoch_decay``. A LambdaLR: resuming restores the step, so the LR picks up
+    where it was."""
+    from torch.optim.lr_scheduler import LambdaLR
+
+    per_epoch = max(1, round(num_training_steps / max(float(epochs), 1e-9)))
+
+    def lr_lambda(step):
+        if warmup_steps and step < warmup_steps:
+            return step / warmup_steps
+        return factor ** (step // per_epoch)
+
+    sched = LambdaLR(optimizer, lr_lambda)
+    sched._me_per_epoch = per_epoch
+    LOG.warning("[qlora_port] LR schedule: warmup %d steps, then x%g at the start of each epoch "
+                "(steps %s), %d steps per epoch", warmup_steps, factor,
+                list(range(per_epoch, num_training_steps, per_epoch)), per_epoch)
+    return sched
+
+
 # ----------------------------------------------------------------------------- item 5: profiler
 def profiler_callback(step, output_dir, callback_base):
     """A ``TrainerCallback`` (``callback_base`` is transformers.TrainerCallback) that records
@@ -286,6 +329,53 @@ def profiler_callback(step, output_dir, callback_base):
 
 
 # ----------------------------------------------------------------------------- item 6: fail fast
+def _children(pid):
+    """Direct child PIDs of ``pid`` (Linux /proc)."""
+    out = []
+    try:
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            try:
+                with open(f"/proc/{d}/stat") as f:
+                    stat = f.read()
+                # field 4 (ppid) comes after the ")" closing the command name, which may contain spaces
+                if int(stat.rsplit(")", 1)[1].split()[1]) == pid:
+                    out.append(int(d))
+            except (OSError, ValueError, IndexError):
+                continue
+    except OSError:
+        pass
+    return out
+
+
+def _kill_children():
+    """SIGKILL this process's descendants (DataLoader / dataset workers). They are forked after CUDA
+    started, so they hold copies of its /dev/nvidia* descriptors: left alive after os._exit (which
+    skips the normal cleanup that stops them), they keep the dead rank's GPU memory allocated."""
+    import signal
+
+    try:
+        todo, seen = [os.getpid()], set()
+        while todo:
+            for c in _children(todo.pop()):
+                if c not in seen:
+                    seen.add(c)
+                    todo.append(c)
+        for c in seen:
+            try:
+                os.kill(c, signal.SIGKILL)
+            except OSError:
+                pass
+    except Exception:  # noqa: BLE001 - never block the exit
+        pass
+
+
+def fail_dir():
+    """Where fail-fast writes each failing rank's traceback (QLORA_PORT_FAIL_DIR, default /tmp)."""
+    return os.environ.get("QLORA_PORT_FAIL_DIR") or "/tmp"
+
+
 def install_fail_fast():
     """On an uncaught exception, print the traceback and this GPU's memory NOW and ``os._exit(1)``,
     so torchrun stops the other ranks. Otherwise interpreter shutdown (process-group teardown) waits
@@ -302,16 +392,34 @@ def install_fail_fast():
 
         rank = os.environ.get("RANK", "?")
         try:
-            print(f"\n[qlora_port] rank {rank} FAILED:", file=sys.stderr, flush=True)
-            traceback.print_exception(etype, value, tb)
-            sys.stderr.flush()
-            import torch
+            text = f"[qlora_port] rank {rank} FAILED:\n" + "".join(traceback.format_exception(etype, value, tb))
+            try:
+                import torch
 
-            if torch.cuda.is_available():
-                d = torch.cuda.current_device()
-                print(f"[qlora_port] rank {rank}: {torch.cuda.memory_allocated(d) / 2**30:.2f} GiB allocated, "
-                      f"{torch.cuda.memory_reserved(d) / 2**30:.2f} GiB reserved", file=sys.stderr, flush=True)
+                if torch.cuda.is_available():
+                    d = torch.cuda.current_device()
+                    text += (f"[qlora_port] rank {rank}: {torch.cuda.memory_allocated(d) / 2**30:.2f} GiB allocated, "
+                             f"{torch.cuda.memory_reserved(d) / 2**30:.2f} GiB reserved\n")
+            except Exception:  # noqa: BLE001 - a CUDA error can make the memory query fail too
+                pass
+            # three outlets: launchers don't always show the workers' raw stderr, but logging (the
+            # path the rest of the run's messages take) and a file always reach the user
+            try:
+                path = os.path.join(fail_dir(), f"qlora_port_rank{rank}.err")
+                with open(path, "w") as f:
+                    f.write(text)
+                text += f"[qlora_port] (also written to {path})\n"
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                LOG.error("\n%s", text)
+                for h in logging.getLogger().handlers + LOG.handlers:
+                    h.flush()
+            except Exception:  # noqa: BLE001
+                pass
+            print("\n" + text, file=sys.stderr, flush=True)
         finally:
+            _kill_children()
             os._exit(1)
 
     hook._me_fail_fast = True

@@ -290,6 +290,39 @@ def test_loss_normalization():
           not patches.token_normalized_loss(fake_trainer(Other()))["after"])
 
 
+# ----------------------------------------------------------------------------- 3b. LR x factor per epoch
+def test_lr_epoch_decay():
+    from micro_engram.runconfig import epoch_step_scheduler as ref_sched
+
+    def lrs(make, steps):
+        p = torch.nn.Parameter(torch.zeros(1))
+        opt = torch.optim.SGD([p], lr=2e-5)
+        s = make(opt)
+        out = []
+        for _ in range(steps):
+            out.append(opt.param_groups[0]["lr"])
+            opt.step()
+            s.step()
+        return out, s, opt
+
+    total, warm = 4458, 223  # this run: 1486 steps per epoch x 3, 5% warmup
+    got, s, opt = lrs(lambda o: patches.epoch_step_scheduler(o, total, warm, 3, 0.5), total)
+    ref, _, _ = lrs(lambda o: ref_sched(o, total, warm, 3, 0.5), total)
+    check("LR per-epoch decay: identical to micro_engram.train's schedule at every step", got == ref)
+    check("LR per-epoch decay: warmup, then 2e-5 / 1e-5 / 5e-6 per epoch",
+          got[0] == 0 and abs(got[warm] - 2e-5) < 1e-12 and abs(got[1485] - 2e-5) < 1e-12
+          and abs(got[1486] - 1e-5) < 1e-12 and abs(got[2972] - 5e-6) < 1e-12, (got[warm], got[1486], got[2972]))
+    # resume: a fresh scheduler loaded from the state dict continues at the same LR
+    state = s.state_dict()
+    p = torch.nn.Parameter(torch.zeros(1))
+    opt2 = torch.optim.SGD([p], lr=2e-5)
+    s2 = patches.epoch_step_scheduler(opt2, total, warm, 3, 0.5)
+    s2.load_state_dict(state)
+    opt2.param_groups[0]["lr"] = s2.get_last_lr()[0]
+    check("LR per-epoch decay: resumed scheduler continues at the same LR", opt2.param_groups[0]["lr"] == opt.param_groups[0]["lr"],
+          (opt2.param_groups[0]["lr"], opt.param_groups[0]["lr"]))
+
+
 # ----------------------------------------------------------------------------- 4. profiler
 def test_profiler():
     from transformers import TrainerCallback
@@ -309,12 +342,43 @@ def test_profiler():
 
 # ----------------------------------------------------------------------------- 5. fail fast
 def test_fail_fast():
-    code = ("import sys; sys.path.insert(0, %r); from micro_engram.axolotl_port import patches; "
-            "assert patches.install_fail_fast(); raise RuntimeError('boom')") % ROOT
-    env = {**os.environ, "WORLD_SIZE": "2", "RANK": "1"}
-    p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
-    check("fail fast: exit code 1 with the traceback and rank", p.returncode == 1 and "rank 1 FAILED" in p.stderr
+    # logging goes to stdout here, like a launcher that only shows the workers' log records
+    # a forked worker (like a DataLoader worker) that would outlive os._exit and keep the GPU memory
+    code = ("import sys, os, time, logging, multiprocessing as mp; sys.path.insert(0, %r); "
+            "logging.basicConfig(stream=sys.stdout)\n"
+            "from micro_engram.axolotl_port import patches\n"
+            "def work(): time.sleep(60)\n"
+            "if __name__ == '__main__':\n"
+            "    w = mp.get_context('fork').Process(target=work); w.start()\n"
+            "    open(os.environ['QLORA_PORT_FAIL_DIR'] + '/worker.pid', 'w').write(str(w.pid))\n"
+            "    assert patches.install_fail_fast(); raise RuntimeError('boom')\n") % ROOT
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, "WORLD_SIZE": "2", "RANK": "1", "QLORA_PORT_FAIL_DIR": d}
+        script = os.path.join(d, "fail.py")
+        open(script, "w").write(code)
+        p = subprocess.run([sys.executable, script], env=env, capture_output=True, text=True, timeout=120)
+        path = os.path.join(d, "qlora_port_rank1.err")
+        written = open(path).read() if os.path.exists(path) else ""
+        wpid = int(open(os.path.join(d, "worker.pid")).read())
+    import time
+
+    def alive(pid):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    for _ in range(20):
+        if not alive(wpid):
+            break
+        time.sleep(0.1)
+    check("fail fast: the rank's forked workers are killed too (they'd keep its GPU memory)", not alive(wpid), wpid)
+    check("fail fast: exit code 1 with the traceback and rank on stderr", p.returncode == 1 and "rank 1 FAILED" in p.stderr
           and "RuntimeError: boom" in p.stderr, (p.returncode, p.stderr[-500:]))
+    check("fail fast: the traceback also goes through logging (seen when raw stderr isn't)",
+          "rank 1 FAILED" in p.stdout and "RuntimeError: boom" in p.stdout, p.stdout[-500:])
+    check("fail fast: and to <QLORA_PORT_FAIL_DIR>/qlora_port_rank1.err", "RuntimeError: boom" in written, written[-300:])
     check("fail fast: off in a single-process run", not patches.install_fail_fast())
 
 
@@ -322,6 +386,7 @@ if __name__ == "__main__":
     test_collator()
     test_global_layers()
     test_loss_normalization()
+    test_lr_epoch_decay()
     test_profiler()
     test_fail_fast()
     print(f"\n{'ALL PASSED' if not FAIL else f'{len(FAIL)} FAILED: {FAIL}'}")
