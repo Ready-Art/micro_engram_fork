@@ -36,9 +36,41 @@ PASSAGE = (
 )
 
 
+class TekkenLite:
+    """tekken.json read with tiktoken (plain text only: encode / decode / bos / eos), for when the
+    installed mistral-common is too old for the file. Same ids as mistral-common's Tekkenizer:
+    the first `default_num_special_tokens` ids are the special tokens, BPE ranks follow."""
+
+    def __init__(self, path):
+        import base64
+        import json
+
+        import tiktoken
+        d = json.load(open(path))
+        cfg = d["config"]
+        self.n_special = cfg["default_num_special_tokens"]
+        inner = cfg["default_vocab_size"] - self.n_special
+        ranks = {base64.b64decode(v["token_bytes"]): v["rank"] for v in d["vocab"][:inner]}
+        self.enc = tiktoken.Encoding(name="tekken", pat_str=cfg["pattern"], mergeable_ranks=ranks, special_tokens={})
+        names = {t["token_str"]: t["rank"] for t in d["special_tokens"]}
+        self.bos_id, self.eos_id = names["<s>"], names["</s>"]
+
+    def encode(self, text, bos=False, eos=False):
+        ids = [t + self.n_special for t in self.enc.encode(text, disallowed_special=())]
+        return [self.bos_id] * bos + ids + [self.eos_id] * eos
+
+    def decode(self, ids):
+        return self.enc.decode([t - self.n_special for t in ids if t >= self.n_special])
+
+
 def tokenizer(path):
-    from mistral_common.tokens.tokenizers.tekken import Tekkenizer
-    return Tekkenizer.from_file(os.path.join(path, "tekken.json"))
+    f = os.path.join(path, "tekken.json")
+    try:
+        from mistral_common.tokens.tokenizers.tekken import Tekkenizer
+        return Tekkenizer.from_file(f)
+    except Exception as e:  # mistral-common missing or older than the file's format
+        print(f"mistral-common cannot read tekken.json ({type(e).__name__}); using the tiktoken reader", flush=True)
+        return TekkenLite(f)
 
 
 @torch.no_grad()
