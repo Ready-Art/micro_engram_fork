@@ -10,6 +10,8 @@ experts, rows longer than the indexer's top-k):
             each rank reads only the expert tensors it holds
   data      mistral-common tokenization (tekken.json next to the repo, if present): chat masks
             (assistant turns + </s>), completion chunks, prefix-stable per-message encoding
+  gpu       (not in the default set; run `python test_nemochonk_train.py gpu` on one GPU): sharded ==
+            plain model with fla, pinned-memory offload and NCCL, then a short training run
   train     the trainer end to end on the tiny checkpoint: loss goes down on a tiny dataset, a
             checkpoint resumes to the same state, the adapter saves and merges
 """
@@ -228,8 +230,242 @@ def test_load():
           f"{reads} reads of {total_exp} tensors")
 
 
+# --------------------------------------------------------------------------- data
+TEKKEN = os.environ.get("NEMOCHONK_TEKKEN", os.path.join(os.path.dirname(HERE.split("/.claude/")[0] + "/"), "tekken.json"))
+if not os.path.isfile(TEKKEN):
+    TEKKEN = os.path.join(HERE, "tekken.json")
+
+CHAT = [{"role": "system", "content": "You are Clay, a mudwing."},
+        {"role": "assistant", "content": "Clay waves a big claw."},
+        {"role": "user", "content": "Hello Clay!"},
+        {"role": "assistant", "content": "Hi! Want some cows?"},
+        {"role": "user", "content": "No thanks."}]
+
+
+def test_data():
+    from micro_engram.nemochonk.data import Tekken, tokenize_rows
+    from micro_engram.train.config import DatasetConfig
+
+    if not os.path.isfile(TEKKEN):
+        check("data: tekken.json found (set NEMOCHONK_TEKKEN)", False, TEKKEN)
+        return
+    tok = Tekken(TEKKEN)
+    out, stats = tokenize_rows(tok, [{"messages": CHAT}], DatasetConfig(path="-", type="chat_template"), 4096)
+    ids, mask = out[0]
+    trained = tok.raw.decode([int(i) for i, m in zip(ids, mask) if m], special_token_policy="keep")
+    check("data: chat trains the assistant turns + </s> only (trailing user turn dropped)",
+          trained == "Clay waves a big claw.</s>Hi! Want some cows?</s>", repr(trained))
+    full = tok.raw.decode([int(i) for i in ids], special_token_policy="keep")
+    check("data: chat starts with <s>, settings before the first user turn",
+          full.startswith("<s>[SYSTEM_PROMPT]") and "[MODEL_SETTINGS]" in full and full.endswith("cows?</s>"), full)
+    tok_low = Tekken(TEKKEN, reasoning_effort="low")
+    ids_low, _ = tok_low.encode_messages(CHAT[:4])
+    check("data: reasoning_effort goes into [MODEL_SETTINGS]",
+          '"reasoning_effort": "low"' in tok_low.raw.decode(ids_low, special_token_policy="keep"))
+    bad = [{"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
+                         {"role": "system", "content": "late system"}, {"role": "user", "content": "c"},
+                         {"role": "assistant", "content": "d"}]}]
+    out_b, st = tokenize_rows(tok, bad, DatasetConfig(path="-", type="chat_template"), 4096)
+    check("data: a conversation mistral-common refuses is skipped and counted", not out_b and st["bad"] == 1, str(st))
+    text = "word " * 300
+    out_c, _ = tokenize_rows(tok, [{"text": text}], DatasetConfig(path="-", type="completion"), 64)
+    lens = [len(i) for i, _ in out_c]
+    flat = [t for i, _ in out_c for t in i]
+    check("data: completion = <s> text </s> in sequence_len chunks",
+          flat[0] == tok.bos_id and flat[-1] == tok.eos_id and max(lens) == 64 and
+          flat == tok.encode(text, bos=True, eos=True), f"chunks {lens}")
+
+
+# --------------------------------------------------------------------------- train
+def make_tiny_release(folder):
+    """Tiny checkpoint with the real tekken vocabulary (262144 rows of dim 128)."""
+    from micro_engram.nemochonk.checkpoint import save_checkpoint
+    import shutil
+
+    params = tiny_params(vocab_size=262144)
+    m = init_random(NemoChonk(NemoChonkConfig.from_params(params)), seed=3)
+    save_checkpoint(m, folder, params)
+    shutil.copy(TEKKEN, os.path.join(folder, "tekken.json"))
+
+
+def train_cfg(root, release, out, **over):
+    data = os.path.join(root, "chats.jsonl")
+    if not os.path.isfile(data):
+        with open(data, "w") as f:
+            for k in range(24):
+                msgs = [{"role": "user", "content": f"Say the dragon rhyme number {k % 3}."},
+                        {"role": "assistant", "content": "Mud and sky and sea and sand, night and rain and ice, one land."}]
+                f.write(json.dumps({"messages": msgs}) + "\n")
+    cfg = dict(base_model=release, datasets=[{"path": data, "type": "chat_template"}], sequence_len=96,
+               output_dir=out, micro_batch_size=1, gradient_accumulation_steps=2, max_steps=8,
+               learning_rate=3e-3, lr_scheduler="constant", lora_r=4, lora_alpha=8, loss_chunk_tokens=64,
+               logging_steps=1, seed=5, dataset_prepared_path=os.path.join(root, "prep"))
+    cfg.update(over)
+    return cfg
+
+
+def worker_train(rank, world, port, root, release, q):
+    import faulthandler
+    import signal
+    faulthandler.register(signal.SIGUSR1, all_threads=False)
+    try:
+        os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE=str(world),
+                          LOCAL_RANK=str(rank), MICRO_ENGRAM_CPU="1")
+        torch.set_num_threads(1)
+        import logging
+        logging.basicConfig(level=logging.ERROR)
+        from micro_engram.nemochonk.train import Trainer, load_config
+
+        res = {}
+        # a: 8 steps in one go (checkpoint at 4)
+        t = Trainer(load_config(train_cfg(root, release, os.path.join(root, "a"), save_steps=4)))
+        t.build()
+        t.train()
+        res["a_log"] = [json.loads(x)["loss"] for x in open(os.path.join(root, "a", "train_log.jsonl"))] if rank == 0 else None
+        res["a"] = {n: p.detach().numpy().copy() for n, p in t.model.lora_named_parameters()}
+        # b: stop at 4, then a new trainer resumes to 8
+        t = Trainer(load_config(train_cfg(root, release, os.path.join(root, "b"), max_steps=4)))
+        t.build()
+        t.train()
+        t = Trainer(load_config(train_cfg(root, release, os.path.join(root, "b"))))
+        t.build()
+        t.train()
+        res["b"] = {n: p.detach().numpy().copy() for n, p in t.model.lora_named_parameters()}
+        q.put((rank, res, None))
+    except Exception:
+        q.put((rank, None, traceback.format_exc()))
+
+
+def test_train():
+    if not os.path.isfile(TEKKEN):
+        check("train: tekken.json found (set NEMOCHONK_TEKKEN)", False, TEKKEN)
+        return
+    world = 2
+    with tempfile.TemporaryDirectory() as root:
+        release = os.path.join(root, "release")
+        make_tiny_release(release)
+        q = mp.get_context("spawn").SimpleQueue()
+        ctx = mp.spawn(worker_train, args=(world, 29730, root, release, q), nprocs=world, join=False)
+        res = sorted([q.get() for _ in range(world)], key=lambda r: r[0])  # read before join: big results fill the pipe
+        ctx.join()
+        for rank, r, err in res:
+            if err:
+                check(f"train: rank {rank} ran", False, err)
+        if any(err for _, _, err in res):
+            return
+        r0, r1 = res[0][1], res[1][1]
+        for r in (r0, r1):
+            for k in ("a", "b"):
+                r[k] = {n: torch.from_numpy(v) for n, v in r[k].items()}
+        log = r0["a_log"]
+        check("train: loss goes down on a repeated chat (>= 2 nats in 8 steps)", log[-1] < log[0] - 2.0,
+              " -> ".join(f"{x:.3f}" for x in log))
+        same_ranks = all(torch.equal(r0["a"][k], r1["a"][k]) for k in r0["a"])
+        check("train: LoRA identical on every rank after training", same_ranks)
+        moved = sum(1 for k, v in r0["a"].items() if k.endswith("lora_B") and v.abs().max() > 0)
+        check("train: every lora_B moved", moved == sum(1 for k in r0["a"] if k.endswith("lora_B")),
+              f"{moved} moved")
+        worst = max(max_rel(r0["b"][k], r0["a"][k]) for k in r0["a"])
+        check("train: stop at step 4 + resume == 8 steps in one go", worst == 0, f"max rel diff {worst:.1e}")
+        ckpts = sorted(os.listdir(os.path.join(root, "a")))
+        check("train: checkpoints + final adapter written",
+              {"checkpoint-4", "checkpoint-8", "adapter_model.safetensors", "adapter_config.json"} <= set(ckpts),
+              str(ckpts))
+
+        # merge: the merged base == base + adapter
+        from merge_nemochonk_lora import merge
+        from micro_engram.nemochonk.checkpoint import load_checkpoint
+        from micro_engram.nemochonk.train import load_adapter_into
+
+        merged_dir = os.path.join(root, "merged")
+        lora_model = merge(release, os.path.join(root, "a"), merged_dir)
+        merged = NemoChonk(NemoChonkConfig.from_dir(merged_dir))
+        load_checkpoint(merged, merged_dir)
+        base = NemoChonk(NemoChonkConfig.from_dir(release))
+        load_checkpoint(base, release)
+        mods = dict(lora_model.named_modules())
+        targets = {n for n, m in mods.items() if getattr(m, "lora_A", None) is not None}
+        bad_t, bad_o, changed = [], [], 0
+        for n, p in merged.named_parameters():
+            mod = n.rsplit(".", 1)[0]
+            if mod in targets and n.endswith(".weight"):
+                want = mods[mod].merged_weight()
+                changed += not torch.equal(want, dict(base.named_parameters())[n])
+                if not torch.equal(p, want):
+                    bad_t.append(n)
+            elif not torch.equal(p, dict(base.named_parameters())[n]):
+                bad_o.append(n)
+        check("merge: every adapted weight == bf16(W + scale * B @ A)", not bad_t and changed == len(targets),
+              f"{len(targets)} targets, {changed} changed, wrong: {bad_t[:3]}")
+        check("merge: every other tensor == the base's", not bad_o, f"differ: {bad_o[:3]}")
+        check("merge: tekken.json copied", os.path.isfile(os.path.join(merged_dir, "tekken.json")))
+        _ = load_adapter_into
+
+
+# --------------------------------------------------------------------------- gpu (one GPU, e.g. the 3060)
+def worker_gpu(rank, world, port, root, release, q):
+    out = []
+    try:
+        os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK="0", WORLD_SIZE="1", LOCAL_RANK="0")
+        os.environ.pop("MICRO_ENGRAM_CPU", None)
+        import logging
+        logging.basicConfig(level=logging.ERROR)
+        import micro_engram.train.offload as O
+        from micro_engram.nemochonk.gdp import _fla_chunk
+        from micro_engram.nemochonk.shard import ShardedNemoChonk, reference_loss_sum
+        from micro_engram.nemochonk.train import Trainer, load_config, setup_dist
+
+        setup_dist()
+        dev = torch.device("cuda", 0)
+        out.append(("gpu: fla is installed (GDP chunked kernel)", bool(_fla_chunk()), ""))
+        O.MIN_BYTES = 0  # the tiny rows are far below 1 MB: offload them anyway
+        tokens, pos, labels = (t.to(dev) for t in rank_batch(0))
+        ref = tiny_model().to(dev)
+        ref.train()
+        loss_ref = reference_loss_sum(ref, tokens, pos, labels)
+        loss_ref.backward()
+        g_ref = _lora_grads((n, p) for n, p in ref.named_parameters() if p.requires_grad)
+        sm = ShardedNemoChonk.from_module(tiny_model(), 0, 1, dev, offload=O.ActivationOffload(dev))
+        sm.module.train()
+        total, _ = sm.loss_sum(tokens, pos, labels)
+        total.backward()
+        pinned = sm.offload.pinned_bytes()
+        sm.end_step()
+        g = _lora_grads(sm.lora_named_parameters())
+        rel = abs(float(total) - float(loss_ref)) / float(loss_ref)
+        out.append(("gpu: sharded loss == plain model", rel < 1e-3, f"rel {rel:.1e}"))
+        worst = max(float((g[k] - g_ref[k]).norm() / g_ref[k].norm().clamp_min(1e-12)) for k in g_ref)
+        out.append(("gpu: sharded LoRA grads == plain model (error / norm)", worst < 5e-2, f"worst {worst:.2e}"))
+        out.append(("gpu: block inputs went through pinned CPU memory", pinned > 0, f"{pinned} bytes"))
+        t = Trainer(load_config(train_cfg(root, release, os.path.join(root, "gpu"), gradient_accumulation_steps=1)))
+        t.build()
+        t.train()
+        log = [json.loads(x) for x in open(os.path.join(root, "gpu", "train_log.jsonl"))]
+        out.append(("gpu: training run, loss goes down", log[-1]["loss"] < log[0]["loss"] - 2.0,
+                    " -> ".join(f"{x['loss']:.3f}" for x in log) + f"; peak {log[-1].get('mem_peak_alloc_gib')} GiB"))
+        q.put((0, out, None))
+    except Exception:
+        q.put((0, out, traceback.format_exc()))
+
+
+def test_gpu():
+    if not torch.cuda.is_available():
+        check("gpu: CUDA available", False, "no GPU")
+        return
+    with tempfile.TemporaryDirectory() as root:
+        release = os.path.join(root, "release")
+        make_tiny_release(release)
+        q = mp.get_context("spawn").SimpleQueue()
+        mp.spawn(worker_gpu, args=(1, 29740, root, release, q), nprocs=1)
+        _, out, err = q.get()
+    for name, ok, detail in out:
+        check(name, ok, detail)
+    if err:
+        check("gpu: ran", False, err)
+
+
 def main():
-    which = sys.argv[1:] or ["shard", "load"]
+    which = sys.argv[1:] or ["shard", "load", "data", "train"]
     for w in which:
         globals()[f"test_{w}"]()
     bad = 0

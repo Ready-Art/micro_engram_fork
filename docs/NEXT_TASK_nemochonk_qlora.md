@@ -93,6 +93,39 @@ Found on the way: the indexer's scores tie exactly at 0 when every head's ReLU i
 sort (earlier key wins), so a document selects the same keys alone or packed. Other engines may break ties
 differently: rare, small differences.
 
+## Phase 2 (done 2026-12-18): real weights, one GPU
+
+`eval_nemochonk.py` on the server's 3060 (weights in CPU RAM, one block on the GPU at a time):
+*Pride and Prejudice* opening, 193 tokens, **loss 0.176 nats/token** (ppl 1.19); greedy continuation
+coherent. Go.
+
+## Phase 3 (written 2026-12-18, CPU-tested; first GPU run pending)
+
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+    torchrun --nproc-per-node 6 -m micro_engram.nemochonk.train configs/nemochonk_lora.yaml
+
+| file | what |
+|---|---|
+| nemochonk/shard.py | frozen base **byte-sharded** (not FSDP2: nothing to reduce-scatter, and blocks mix bf16/fp32/uint8): each block's frozen tensors are one flat 64-byte-aligned buffer, 1/world per rank; all_gather per block with the next block prefetched (forward and backward); `functional_call` with the gathered views. Per-block reentrant recompute (`_Block`): forward without autograd keeps only the block input (pinned CPU with `activation_offloading`), backward re-gathers, recomputes and back-props (LoRA dropout RNG replayed). Embedding / head row-sharded (`VocabShard.from_local`), **head in fp32** (bf16 logits would round a logit of 20 by 0.08). Loading reads only the tensors this rank holds bytes of. |
+| nemochonk/data.py | tekken via mistral-common (finetuning mode): each message encoded by the calls `encode_instruct` makes (checked equal to it), assistant turns + `</s>` trained; trailing untrained turns dropped; refused conversations counted and skipped. Packing / collation from micro_engram.train. |
+| nemochonk/train.py | config (pydantic, unknown keys are errors), data-parallel loop: loss sum / global trained tokens, LoRA grads all-reduced, AdamW (fused), cosine/linear/constant schedules, checkpoints (adapter + optimizer + scheduler, `trainer_state.json` last), auto-resume, `profile_step`, wandb. |
+| merge_nemochonk_lora.py | base + adapter -> Mistral folder (bf16 trunk, original MXFP4 bytes) for llama.cpp's converter; ~57 GB CPU RAM. |
+| configs/nemochonk_lora.yaml | example run. |
+
+Tests (`python test_nemochonk_train.py`, CPU, gloo): sharded == plain model on 3 ranks (loss rel 7e-8;
+LoRA grads bit-exact with 1 rank, within the plain model's own bf16 noise with 3: the plain model moves
+by 3e-2 just from scaling the loss before vs after the backward), with/without prefetch, with dropout;
+checkpoint -> shards byte-exact, each rank reads only its experts; tekken chat masks; 2-rank training
+(loss 13.2 -> 9.3 in 8 steps, ranks identical, stop + resume bit-exact); merge = bf16(W + s B A).
+`python test_nemochonk_train.py gpu` (one GPU): fla, NCCL, pinned offload, fused AdamW, short run.
+
+Memory per GPU (6 ranks, from the real params.json): blocks 8.5 GiB + vocab 0.75 GiB + LoRA/Adam 0.53
+GiB + up to two gathered blocks (largest 1.77 GiB) + one block's recompute graph. Pinned host memory for
+the block inputs: 2.8 GiB per GPU at 4096 tokens, 5.6 GiB at 8192 (x6 GPUs).
+
+Found on the way: a cache race in `prepare` (micro_engram.train too): a rank that found the cache file
+rank 0 had just written skipped the barrier rank 0 was waiting in. Only rank 0 checks now.
+
 ## Phases still to do
 
 2. Real weights on the 6x3090: load (per-rank, sharded), eval loss on held-out text + greedy generation,
@@ -106,6 +139,10 @@ differently: rare, small differences.
 5. Export: `save_checkpoint` (LoRA merged) -> llama.cpp converter -> GGUF.
 
 ## Open questions for the owner
+
+- `reasoning_effort`: tekken v15 puts `[MODEL_SETTINGS]{"reasoning_effort": "high"}` before the first user
+  turn of every chat by default (allowed: low / high / max; no "none"). For RP replies without thinking,
+  training under "high" teaches the model to skip thinking at high effort. Pick one and serve with the same.
 
 - Chat format: use mistral-common's tekken template (the `chat_template.jinja` next to the files is a
   Llama 3 template, probably unrelated).

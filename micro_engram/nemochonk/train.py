@@ -1,0 +1,487 @@
+"""LoRA training of NemoChonk (Mistral 5 preview) on a frozen base, data parallel over GPUs.
+
+    torchrun --nproc-per-node 6 -m micro_engram.nemochonk.train configs/nemochonk_lora.yaml
+
+What runs where (see shard.py): the frozen base is byte-sharded over the GPUs and gathered one
+block at a time; LoRA adapters (fp32) and AdamW are replicated, their gradients all-reduced.
+Every GPU trains its own packed rows (documents never see each other). The loss is the
+vocab-parallel chunked cross entropy (fp32 head, no full logits). Loss terms are summed and
+divided by the trained tokens of the whole optimizer step (all micro-batches, all GPUs).
+
+Checkpoints: output_dir/checkpoint-N/ (adapter + optimizer + scheduler + trainer_state.json,
+written last); the final adapter in output_dir/. Merge it into the base with
+merge_nemochonk_lora.py (Mistral folder out, for llama.cpp's converter).
+"""
+import json
+import logging
+import math
+import os
+import shutil
+import time
+from typing import Dict, List, Literal, Optional
+
+import torch
+import torch.distributed as dist
+import yaml
+from pydantic import BaseModel, ConfigDict, model_validator
+
+from ..train.config import DatasetConfig
+from ..train.data import EpochPlan, collate
+from .lora import GROUPS
+
+LOG = logging.getLogger("micro_engram.nemochonk")
+STATE_FILE = "trainer_state.json"
+ADAPTER_FILE = "adapter_model.safetensors"
+ADAPTER_CONFIG = "adapter_config.json"
+OPTIM_FILE = "optimizer.pt"
+
+
+class NemoChonkTrainConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base_model: str                                   # the release folder (params.json, tekken.json, consolidated*)
+    # --- LoRA (owner 2026-12-18: every group on to start; drop groups one at a time if it does not fit)
+    lora_groups: List[str] = list(GROUPS)
+    lora_r: int = 16
+    lora_alpha: float = 32
+    lora_dropout: float = 0.0
+    # --- data
+    datasets: List[DatasetConfig]
+    sequence_len: int = 4096
+    dataset_prepared_path: Optional[str] = None
+    reasoning_effort: Optional[Literal["low", "high", "max"]] = None  # chat [MODEL_SETTINGS]; None: tekken's default (high)
+    shuffle_each_epoch: bool = True
+    # --- training
+    output_dir: str
+    micro_batch_size: int = 1
+    gradient_accumulation_steps: int = 1
+    num_epochs: float = 1
+    max_steps: Optional[int] = None
+    learning_rate: float = 1e-4
+    lr_scheduler: Literal["constant", "constant_with_warmup", "cosine", "linear"] = "cosine"
+    cosine_min_lr_ratio: float = 0.0
+    warmup_ratio: Optional[float] = None
+    warmup_steps: Optional[int] = None
+    weight_decay: float = 0.0
+    adam_beta1: float = 0.9
+    adam_beta2: float = 0.999
+    adam_epsilon: float = 1e-8
+    max_grad_norm: float = 1.0
+    seed: int = 42
+    activation_offloading: bool = True                # block inputs to pinned CPU memory (~18 KB/token/block)
+    prefetch_blocks: bool = True                      # gather the next block while this one runs
+    loss_chunk_tokens: int = 2048
+    # --- checkpoints / logging
+    save_steps: Optional[int] = None
+    save_total_limit: Optional[int] = None
+    auto_resume_from_checkpoints: bool = True
+    resume_from_checkpoint: Optional[str] = None
+    logging_steps: int = 1
+    profile_step: Optional[int] = None                # torch.profiler on this step -> output_dir/profile/
+    wandb_project: Optional[str] = None
+    wandb_name: Optional[str] = None
+    wandb_entity: Optional[str] = None
+    wandb_mode: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _check(self):
+        bad = set(self.lora_groups) - set(GROUPS)
+        if bad:
+            raise ValueError(f"unknown lora_groups {sorted(bad)}; choose from {GROUPS}")
+        if not self.lora_groups:
+            raise ValueError("lora_groups is empty: nothing to train")
+        return self
+
+    def get(self, key, default=None):  # train.data reads a few keys this way
+        v = getattr(self, key, default)
+        return default if v is None else v
+
+
+def load_config(path_or_dict):
+    if isinstance(path_or_dict, dict):
+        return NemoChonkTrainConfig(**path_or_dict)
+    with open(path_or_dict, encoding="utf-8") as f:
+        return NemoChonkTrainConfig(**(yaml.safe_load(f) or {}))
+
+
+def _log0(msg):
+    if not dist.is_initialized() or dist.get_rank() == 0:
+        LOG.warning(msg)
+
+
+def setup_dist():
+    rank, world = int(os.environ.get("RANK", 0)), int(os.environ.get("WORLD_SIZE", 1))
+    local = int(os.environ.get("LOCAL_RANK", 0))
+    cuda = torch.cuda.is_available() and os.environ.get("MICRO_ENGRAM_CPU") != "1"
+    device = torch.device("cuda", local) if cuda else torch.device("cpu")
+    if cuda:
+        torch.cuda.set_device(device)
+    if not dist.is_initialized():
+        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+        os.environ.setdefault("MASTER_PORT", "29500")
+        dist.init_process_group("nccl" if cuda else "gloo", rank=rank, world_size=world,
+                                **({"device_id": device} if cuda else {}))
+    return dist.get_rank(), dist.get_world_size(), device
+
+
+def lr_lambda(name, warmup, total, min_ratio):
+    def f(step):
+        if name == "constant":
+            return 1.0
+        if step < warmup:
+            return (step + 1) / (warmup + 1)
+        if name == "constant_with_warmup":
+            return 1.0
+        p = min(1.0, (step - warmup) / max(1, total - warmup))
+        if name == "linear":
+            return max(min_ratio, 1.0 - p * (1.0 - min_ratio))
+        return min_ratio + (1 - min_ratio) * 0.5 * (1 + math.cos(math.pi * p))
+    return f
+
+
+def build_model(cfg, rank, world, device, offload=None):
+    """The sharded model with fresh LoRA adapters (same values on every rank)."""
+    from .config import NemoChonkConfig
+    from .lora import add_lora
+    from .model import NemoChonk
+    from .shard import ShardedNemoChonk, materialize_lora
+
+    mcfg = NemoChonkConfig.from_dir(cfg.base_model)
+    with torch.device("meta"):
+        module = NemoChonk(mcfg)
+        add_lora(module, cfg.lora_groups, r=cfg.lora_r, alpha=cfg.lora_alpha, dropout=cfg.lora_dropout)
+    materialize_lora(module, cfg.seed)
+    return ShardedNemoChonk.from_checkpoint(module, cfg.base_model, rank, world, device,
+                                            chunk_tokens=cfg.loss_chunk_tokens, offload=offload,
+                                            prefetch=cfg.prefetch_blocks)
+
+
+def adapter_config(cfg):
+    return {"format": "micro_engram.nemochonk.lora", "base_model": os.path.abspath(cfg.base_model),
+            "lora_groups": list(cfg.lora_groups), "r": cfg.lora_r, "alpha": cfg.lora_alpha,
+            "dropout": cfg.lora_dropout}
+
+
+def save_adapter(model, cfg, folder):
+    from safetensors.torch import save_file
+
+    os.makedirs(folder, exist_ok=True)
+    save_file({n: p.detach().float().cpu().contiguous() for n, p in model.lora_named_parameters()},
+              os.path.join(folder, ADAPTER_FILE))
+    with open(os.path.join(folder, ADAPTER_CONFIG), "w") as f:
+        json.dump(adapter_config(cfg), f, indent=2)
+
+
+def load_adapter_into(named_params, folder):
+    """Copy an adapter file into LoRA parameters (names must match exactly)."""
+    from safetensors.torch import load_file
+
+    sd = load_file(os.path.join(folder, ADAPTER_FILE))
+    params = dict(named_params)
+    if set(sd) != set(params):
+        miss, extra = sorted(set(params) - set(sd)), sorted(set(sd) - set(params))
+        raise ValueError(f"adapter {folder} does not match this model's LoRA targets: "
+                         f"missing {miss[:5]} ({len(miss)}), unexpected {extra[:5]} ({len(extra)})")
+    with torch.no_grad():
+        for n, p in params.items():
+            p.copy_(sd[n].to(p.dtype))
+
+
+class Trainer:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.rank, self.world, self.device = setup_dist()
+        self.global_step = self.epoch = self.step_in_epoch = 0
+        self.wandb = None
+        self.pbar = None
+
+    # ------------------------------------------------------------------ setup
+    def build(self):
+        from ..train.offload import ActivationOffload
+        from .data import Tekken, prepare
+
+        cfg = self.cfg
+        torch.manual_seed(cfg.seed)
+        self.tok = Tekken(cfg.base_model, cfg.reasoning_effort)
+        self.samples = prepare(cfg, self.tok, self.rank, barrier=dist.barrier)
+        self.plan = EpochPlan(self.samples, cfg, self.world)
+        self.pad_id = self.tok.pad_id
+        t0 = time.time()
+        offload = ActivationOffload(self.device) if cfg.activation_offloading and self.device.type == "cuda" else None
+        self.model = build_model(cfg, self.rank, self.world, self.device, offload)
+        self.model.module.train()
+        self.params = self.model.lora_parameters()
+        fused = self.device.type == "cuda"
+        decay = [p for n, p in self.model.lora_named_parameters()]
+        self.opt = torch.optim.AdamW([{"params": decay, "weight_decay": cfg.weight_decay}], lr=cfg.learning_rate,
+                                     betas=(cfg.adam_beta1, cfg.adam_beta2), eps=cfg.adam_epsilon,
+                                     **({"fused": True} if fused else {}))
+        self.total_steps = self._count_steps()
+        warm = cfg.warmup_steps if cfg.warmup_steps is not None else (
+            math.ceil(cfg.warmup_ratio * self.total_steps) if cfg.warmup_ratio else 0)
+        self.sched = torch.optim.lr_scheduler.LambdaLR(
+            self.opt, lr_lambda(cfg.lr_scheduler, warm, self.total_steps, cfg.cosine_min_lr_ratio))
+        n_lora = sum(p.numel() for p in self.params)
+        _log0(f"[nemochonk] loaded in {time.time() - t0:.0f} s; base on this GPU: "
+              f"{self.model.shard_bytes() / 2**30:.2f} GiB (1/{self.world} of the blocks + its vocab rows); "
+              f"LoRA r={cfg.lora_r} on {', '.join(cfg.lora_groups)}: {n_lora / 1e6:.1f}M params (replicated)")
+        _log0(f"[nemochonk] {len(self.samples):,} samples, {len(self.plan.bins(0)):,} rows of {cfg.sequence_len} "
+              f"tokens, {self.plan.per_step} rows per step, {self.total_steps} steps; warmup {warm}")
+        if self.device.type == "cuda":
+            _log0(f"[nemochonk] after setup: {torch.cuda.memory_allocated(self.device) / 2**30:.2f} GiB allocated")
+
+    def _count_steps(self):
+        cfg = self.cfg
+        if cfg.max_steps:
+            return int(cfg.max_steps)
+        full, frac = int(math.floor(cfg.num_epochs)), cfg.num_epochs - math.floor(cfg.num_epochs)
+        n = sum(self.plan.steps_per_epoch(e) for e in range(full))
+        if frac > 0:
+            n += int(self.plan.steps_per_epoch(full) * frac)
+        if n <= 0:
+            raise ValueError(f"no optimizer steps: {len(self.samples):,} samples pack into "
+                             f"{len(self.plan.bins(0)):,} rows, fewer than one step needs ({self.plan.per_step})")
+        return n
+
+    # ------------------------------------------------------------------ one step
+    def _micro_batch(self, bins):
+        b = collate(self.samples, bins, self.cfg.sequence_len, self.pad_id)
+        # several rows -> one long row: every row starts a document (position 0), labels never cross
+        return {k: v.reshape(-1).to(self.device, non_blocking=True) for k, v in b.items()}
+
+    def train_step(self, micro):
+        batches = [self._micro_batch(b) for b in micro]
+        count = torch.stack([(b["labels"] != -100).sum() for b in batches]).sum().float()
+        dist.all_reduce(count)
+        count = count.clamp_min(1)
+        loss = torch.zeros((), device=self.device)
+        for b in batches:
+            total, _ = self.model.loss_sum(b["input_ids"], b["position_ids"], b["labels"])
+            (total / count).backward()
+            self.model.end_step()
+            loss += total.detach()
+        dist.all_reduce(loss)
+        self._reduce_grads()
+        norm = torch.nn.utils.clip_grad_norm_(self.params, self.cfg.max_grad_norm or float("inf"))
+        lr = self.opt.param_groups[0]["lr"]
+        self.opt.step()
+        self.opt.zero_grad(set_to_none=True)
+        self.sched.step()
+        mean = float(loss / count)
+        return {"loss": mean, "ppl": math.exp(min(mean, 50.0)), "grad_norm": float(norm),
+                "learning_rate": lr, "tokens": int(count)}
+
+    def _reduce_grads(self):
+        """Each rank's gradient is of its tokens' loss / the step's global token count: sum them."""
+        for p in self.params:
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+        if self.world == 1:
+            return
+        flat = torch.cat([p.grad.reshape(-1) for p in self.params])
+        dist.all_reduce(flat)
+        k = 0
+        for p in self.params:
+            n = p.numel()
+            p.grad.copy_(flat[k:k + n].view_as(p))
+            k += n
+
+    # ------------------------------------------------------------------ loop
+    def train(self):
+        cfg = self.cfg
+        self._maybe_resume()
+        if self.rank == 0:
+            os.makedirs(cfg.output_dir, exist_ok=True)
+            self._init_wandb()
+            try:
+                from tqdm import tqdm
+                self.pbar = tqdm(total=self.total_steps, initial=self.global_step, dynamic_ncols=True, unit="step")
+            except ImportError:
+                self.pbar = None
+        t_last, toks = time.time(), 0
+        while self.global_step < self.total_steps:
+            n_ep = self.plan.steps_per_epoch(self.epoch)
+            if self.step_in_epoch >= n_ep:
+                self.epoch, self.step_in_epoch = self.epoch + 1, 0
+                continue
+            if self.device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(self.device)
+            micro = self.plan.micro_batches(self.epoch, self.step_in_epoch, self.rank)
+            if cfg.profile_step and self.global_step + 1 == cfg.profile_step:
+                logs = self._profiled_step(micro)
+            else:
+                logs = self.train_step(micro)
+            self.global_step += 1
+            self.step_in_epoch += 1
+            toks += logs.pop("tokens")
+            if self.pbar is not None:
+                self.pbar.update(1)
+                self.pbar.set_postfix_str(f"loss {logs['loss']:.4f}")
+            if self.global_step % cfg.logging_steps == 0 or self.global_step == self.total_steps:
+                dt = time.time() - t_last
+                logs.update(self._memory())
+                logs.update({"epoch": round(self.epoch + self.step_in_epoch / max(1, n_ep), 4),
+                             "step": self.global_step, "s_per_step": round(dt / cfg.logging_steps, 2),
+                             "trained_tokens_per_s": round(toks / max(dt, 1e-9), 1)})
+                self._log(logs)
+                t_last, toks = time.time(), 0
+            if cfg.save_steps and self.global_step % cfg.save_steps == 0:
+                self.save_checkpoint()
+        if self.pbar is not None:
+            self.pbar.close()
+        if not cfg.save_steps or self.global_step % cfg.save_steps:
+            self.save_checkpoint()
+        if self.rank == 0:
+            save_adapter(self.model, cfg, cfg.output_dir)
+            _log0(f"[nemochonk] done: adapter in {cfg.output_dir}; merge it with "
+                  f"python merge_nemochonk_lora.py {cfg.base_model} {cfg.output_dir} <out dir>")
+            if self.wandb:
+                self.wandb.finish()
+        dist.barrier()
+
+    def _profiled_step(self, micro):
+        from torch.profiler import ProfilerActivity, profile
+
+        acts = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if self.device.type == "cuda" else [])
+        with profile(activities=acts, record_shapes=False) as prof:
+            logs = self.train_step(micro)
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+        if self.rank == 0:
+            folder = os.path.join(self.cfg.output_dir, "profile")
+            os.makedirs(folder, exist_ok=True)
+            base = os.path.join(folder, f"rank0_step{self.global_step + 1}")
+            try:
+                prof.export_chrome_trace(base + ".json")
+                key = "cuda_time_total" if self.device.type == "cuda" else "cpu_time_total"
+                with open(base + ".txt", "w") as f:
+                    f.write(prof.key_averages().table(sort_by=key, row_limit=50))
+                LOG.warning(f"[nemochonk] profile written: {base}.txt (top kernels), {base}.json (timeline)")
+            except Exception as e:  # noqa: BLE001
+                LOG.warning(f"[nemochonk] writing the profile failed (training continues): {e}")
+        return logs
+
+    def _memory(self):
+        if self.device.type != "cuda":
+            return {}
+        m = torch.tensor([torch.cuda.max_memory_allocated(self.device), torch.cuda.max_memory_reserved(self.device)],
+                         dtype=torch.float64, device=self.device) / 2**30
+        allm = [torch.zeros_like(m) for _ in range(self.world)]
+        dist.all_gather(allm, m)
+        allm = torch.stack(allm)
+        out = {"mem_peak_alloc_gib": round(float(allm[:, 0].max()), 2),
+               "mem_peak_reserved_gib": round(float(allm[:, 1].max()), 2)}
+        off = self.model.offload
+        if off is not None:
+            out["pinned_cpu_gib"] = round(off.pinned_bytes() / 2**30, 2)
+        return out
+
+    def _log(self, logs):
+        if self.rank != 0:
+            return
+        line = json.dumps({k: (round(v, 6) if isinstance(v, float) else v) for k, v in logs.items()})
+        (self.pbar.write if self.pbar is not None else print)(line)
+        with open(os.path.join(self.cfg.output_dir, "train_log.jsonl"), "a") as f:
+            f.write(line + "\n")
+        if self.wandb:
+            self.wandb.log({k: v for k, v in logs.items() if isinstance(v, (int, float))}, step=self.global_step)
+
+    def _init_wandb(self):
+        cfg = self.cfg
+        if not cfg.wandb_project or cfg.wandb_mode == "disabled":
+            return
+        import wandb
+
+        self.wandb = wandb
+        wandb.init(project=cfg.wandb_project, name=cfg.wandb_name, entity=cfg.wandb_entity, mode=cfg.wandb_mode,
+                   config=cfg.model_dump(), resume="allow")
+
+    # ------------------------------------------------------------------ checkpoints
+    def save_checkpoint(self):
+        cfg = self.cfg
+        folder = os.path.join(cfg.output_dir, f"checkpoint-{self.global_step}")
+        if self.rank == 0:  # adapters and optimizer are replicated: rank 0 has everything
+            save_adapter(self.model, cfg, folder)
+            torch.save({"optimizer": self.opt.state_dict(), "scheduler": self.sched.state_dict(),
+                        "rng": torch.get_rng_state()}, os.path.join(folder, OPTIM_FILE))
+            with open(os.path.join(folder, STATE_FILE), "w") as f:
+                json.dump({"global_step": self.global_step, "epoch": self.epoch, "step_in_epoch": self.step_in_epoch,
+                           "total_steps": self.total_steps, "trainer": "micro_engram.nemochonk.train"}, f, indent=2)
+            self._rotate()
+        dist.barrier()
+        _log0(f"[nemochonk] saved {folder}")
+
+    def _rotate(self):
+        limit = self.cfg.save_total_limit
+        if not limit:
+            return
+        for _, c in _checkpoints(self.cfg.output_dir)[:-limit]:
+            shutil.rmtree(c, ignore_errors=True)
+
+    def _maybe_resume(self):
+        cfg = self.cfg
+        ckpt = cfg.resume_from_checkpoint
+        if ckpt is None and cfg.auto_resume_from_checkpoints and os.path.isdir(cfg.output_dir):
+            done = _checkpoints(cfg.output_dir)
+            ckpt = done[-1][1] if done else None
+        if not ckpt:
+            return
+        with open(os.path.join(ckpt, STATE_FILE)) as f:
+            st = json.load(f)
+        if st.get("trainer") != "micro_engram.nemochonk.train":
+            raise ValueError(f"{ckpt} was not written by micro_engram.nemochonk.train")
+        load_adapter_into(self.model.lora_named_parameters(), ckpt)
+        blob = torch.load(os.path.join(ckpt, OPTIM_FILE), map_location="cpu", weights_only=False)
+        self.opt.load_state_dict(blob["optimizer"])
+        self.sched.load_state_dict(blob["scheduler"])
+        for g in self.opt.param_groups:  # the YAML's LR wins (so it can change on resume)
+            g["initial_lr"] = self.cfg.learning_rate
+        self.sched.base_lrs = [self.cfg.learning_rate]
+        for g, f in zip(self.opt.param_groups, self.sched.lr_lambdas):
+            g["lr"] = self.cfg.learning_rate * f(self.sched.last_epoch)
+        self.global_step, self.epoch, self.step_in_epoch = st["global_step"], st["epoch"], st["step_in_epoch"]
+        _log0(f"[nemochonk] resumed from {ckpt}: step {self.global_step}, epoch {self.epoch}")
+
+
+def _checkpoints(output_dir):
+    import glob
+    import re
+
+    return sorted((int(m.group(1)), c) for c in glob.glob(os.path.join(output_dir, "checkpoint-*"))
+                  if (m := re.search(r"checkpoint-(\d+)$", c)) and os.path.isfile(os.path.join(c, STATE_FILE)))
+
+
+def main(argv=None):
+    import argparse
+
+    ap = argparse.ArgumentParser(description="LoRA training of NemoChonk (torchrun -m micro_engram.nemochonk.train cfg.yaml)")
+    ap.add_argument("config")
+    args = ap.parse_args(argv)
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(message)s")
+    if os.environ.get("RANK", "0") != "0":
+        logging.getLogger("micro_engram").setLevel(logging.ERROR)
+    cfg = load_config(args.config)
+    t = Trainer(cfg)
+    try:
+        t.build()
+        t.train()
+    except BaseException:
+        # exit hard: destroy_process_group() would wait for ranks stuck in a collective
+        import sys
+        import traceback
+
+        rank = os.environ.get("RANK", "?")
+        print(f"\n[nemochonk] rank {rank} FAILED:", file=sys.stderr, flush=True)
+        traceback.print_exc()
+        sys.stderr.flush()
+        if torch.cuda.is_available():
+            dev = torch.cuda.current_device()
+            print(f"[nemochonk] rank {rank}: {torch.cuda.memory_allocated(dev) / 2**30:.2f} GiB allocated, "
+                  f"{torch.cuda.memory_reserved(dev) / 2**30:.2f} GiB reserved", file=sys.stderr, flush=True)
+        os._exit(1)
+    if dist.is_initialized():
+        dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

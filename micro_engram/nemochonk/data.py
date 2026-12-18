@@ -170,15 +170,16 @@ def prepare(cfg, tok, rank=0, barrier=None):
     folder = None
     if cfg.dataset_prepared_path:
         folder = os.path.join(cfg.dataset_prepared_path, "nemochonk-" + data_hash(cfg, tok))
-    if folder and os.path.isfile(os.path.join(folder, "samples.npz")):
-        LOG.warning(f"[nemochonk] tokenized data from cache {folder}")
-        return Samples.load(folder)
     if folder is None:
-        return tokenize_all(cfg, tok)
+        return tokenize_all(cfg, tok)  # every rank (no shared cache)
+    # only rank 0 looks at the cache before the barrier: a rank that found the file rank 0 had
+    # just written would skip the barrier and leave rank 0 waiting in it forever
     if rank == 0:
-        s = tokenize_all(cfg, tok)
-        s.save(folder)
-        LOG.warning(f"[nemochonk] tokenized data cached in {folder}")
+        if os.path.isfile(os.path.join(folder, "samples.npz")):
+            LOG.warning(f"[nemochonk] tokenized data from cache {folder}")
+        else:
+            tokenize_all(cfg, tok).save(folder)
+            LOG.warning(f"[nemochonk] tokenized data cached in {folder}")
     if barrier is not None:
         barrier()
     return Samples.load(folder)
