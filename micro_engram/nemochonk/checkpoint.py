@@ -10,6 +10,7 @@ Saving writes the same format with a bf16 trunk (no qscale tensors) and the expe
 bytes, which llama.cpp's converter (conversion/nemochonk.py) reads as is.
 """
 import json
+import math
 import os
 import re
 
@@ -85,51 +86,69 @@ def _shards(path: str) -> dict[str, list[str]]:
     return out
 
 
-@torch.no_grad()
-def load_checkpoint(model, path: str, wanted=None, device="cpu", strict: bool = True):
-    """Copy the checkpoint into `model`'s parameters (already allocated, any device).
-    `wanted(param_name) -> bool` restricts loading (e.g. to one rank's blocks)."""
+def iter_checkpoint(path: str, cfg: NemoChonkConfig, wanted=None):
+    """Every text tensor of the checkpoint as (checkpoint name, module param name, expert slot,
+    load), shard by shard. `load()` reads the tensor (fp8 already dequantized to bf16); a caller
+    that does not need it never calls it, so nothing is read. `wanted(param_name, slot)` filters
+    before anything is yielded."""
     from safetensors import safe_open
 
-    cfg = model.cfg
     s2b = sublayer_to_block(cfg)
-    params = dict(model.named_parameters())
-    loaded: set[str] = set()
-    expert_rows: dict[str, int] = {}
     for shard, names in _shards(path).items():
-        with safe_open(os.path.join(path, shard), "pt", device=str(device)) as h:
+        with safe_open(os.path.join(path, shard), "pt", device="cpu") as h:
             keys = set(h.keys())
             for name in names:
                 target = ckpt_to_module(name, s2b)
                 if target is None:
                     continue
                 pname, slot = target
-                if wanted is not None and not wanted(pname):
+                if wanted is not None and not wanted(pname, slot):
                     continue
-                if pname not in params:
-                    if strict:
-                        raise KeyError(f"checkpoint tensor {name} -> {pname} has no parameter")
-                    continue
-                p = params[pname]
-                t = h.get_tensor(name)
-                if slot is not None:
-                    if t.dtype != torch.uint8:
-                        raise TypeError(f"{name}: routed experts must be packed MXFP4 (uint8), got {t.dtype}")
-                    p[slot[0]].copy_(t)
-                    expert_rows[pname] = expert_rows.get(pname, 0) + 1
-                    continue
-                q = name.removesuffix("weight") + "qscale_weight"
-                if t.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-                    if q not in keys:
-                        raise KeyError(f"{name} is fp8 but {q} is not in the same shard")
-                    t = dequant_fp8_block(t, h.get_tensor(q))
-                if t.shape != p.shape:
-                    if t.numel() == p.numel() and pname.endswith("_conv1d"):
-                        t = t.reshape(p.shape)  # tolerate [C, 1, W]; the release stores [C, W]
-                    else:
-                        raise ValueError(f"{name}: shape {tuple(t.shape)} != {pname} {tuple(p.shape)}")
-                p.copy_(t.to(p.dtype))
-                loaded.add(pname)
+
+                def load(name=name, h=h, keys=keys):
+                    t = h.get_tensor(name)
+                    if t.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                        q = name.removesuffix("weight") + "qscale_weight"
+                        if q not in keys:
+                            raise KeyError(f"{name} is fp8 but {q} is not in the same shard")
+                        t = dequant_fp8_block(t, h.get_tensor(q))
+                    return t
+
+                yield name, pname, slot, load
+
+
+def fit_tensor(name: str, pname: str, t: torch.Tensor, shape) -> torch.Tensor:
+    """The checkpoint tensor in the parameter's shape (conv weights may come as [C, 1, W])."""
+    if tuple(t.shape) == tuple(shape):
+        return t
+    if t.numel() == math.prod(shape) and pname.endswith("_conv1d"):
+        return t.reshape(shape)
+    raise ValueError(f"{name}: shape {tuple(t.shape)} != {pname} {tuple(shape)}")
+
+
+@torch.no_grad()
+def load_checkpoint(model, path: str, wanted=None, device="cpu", strict: bool = True):
+    """Copy the checkpoint into `model`'s parameters (already allocated, any device).
+    `wanted(param_name) -> bool` restricts loading (e.g. to one rank's blocks)."""
+    params = dict(model.named_parameters())
+    loaded: set[str] = set()
+    expert_rows: dict[str, int] = {}
+    want = None if wanted is None else (lambda n, slot: wanted(n))
+    for name, pname, slot, load in iter_checkpoint(path, model.cfg, want):
+        if pname not in params:
+            if strict:
+                raise KeyError(f"checkpoint tensor {name} -> {pname} has no parameter")
+            continue
+        p = params[pname]
+        t = load()
+        if slot is not None:
+            if t.dtype != torch.uint8:
+                raise TypeError(f"{name}: routed experts must be packed MXFP4 (uint8), got {t.dtype}")
+            p[slot[0]].copy_(t)
+            expert_rows[pname] = expert_rows.get(pname, 0) + 1
+            continue
+        p.copy_(fit_tensor(name, pname, t, p.shape).to(p.dtype))
+        loaded.add(pname)
     for pname, n in expert_rows.items():
         if n != params[pname].shape[0]:
             raise ValueError(f"{pname}: {n} experts loaded, expected {params[pname].shape[0]}")

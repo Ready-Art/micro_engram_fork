@@ -1,0 +1,403 @@
+"""NemoChonk across GPUs for LoRA training: the frozen base sharded by bytes, one block gathered
+at a time; LoRA replicated (data parallel).
+
+Why not FSDP2: nothing in the base trains, so there is nothing to reduce-scatter, and a block
+mixes bf16, fp32 and packed-MXFP4 uint8 tensors. Here every block's frozen tensors are laid out
+as one flat byte buffer (64-byte aligned entries) and each rank keeps 1/world of the bytes
+(`BlockShard`). Running a block = all_gather the bytes, view them as the block's tensors, run the
+module with them (`torch.func.functional_call`), drop the buffer. The next block's gather is
+issued before the current block runs (prefetch), on both the forward and the backward pass.
+
+Per block, the training forward runs WITHOUT autograd and keeps only the block's input
+(`_Block`), on the CPU when activation offloading is on (pinned memory, side-stream copy). The
+backward gathers the block again, recomputes it with autograd from that input and back-propagates
+the incoming gradient: LoRA gradients accumulate into the replicated adapters (all-reduced by the
+trainer), the input gradient goes to the block before. One gathered block's graph is alive at a
+time. (This is reentrant gradient checkpointing per block, with the weights re-gathered.)
+
+Embedding and output head are row-sharded over the ranks (train.head.VocabShard: all_to_all for
+the embedding, chunked vocab-parallel loss); the final readout + norm are tiny and replicated.
+Every rank must run the same blocks in the same order (collectives): rows have the same length on
+every rank (padded), so they do.
+"""
+import math
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch.func import functional_call
+
+from ..rows import row_range
+from ..train.head import VocabShard
+from .checkpoint import fit_tensor, iter_checkpoint
+from .gdp import doc_starts_from_positions
+
+ALIGN = 64
+
+
+def _align(n, a=ALIGN):
+    return -(-n // a) * a
+
+
+def _nbytes(shape, dtype):
+    return math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+
+
+class BlockShard:
+    """The frozen tensors of one module as a flat byte buffer, 1/world of it on this rank.
+
+    entries: name -> (dtype, shape, byte offset). Rank r owns bytes [r*per, (r+1)*per)."""
+
+    def __init__(self, module, rank, world, device):
+        self.rank, self.world, self.device = rank, world, device
+        self.entries, off = {}, 0
+        for name, p in module.named_parameters():
+            if p.requires_grad:
+                continue  # LoRA: replicated, trained
+            self.entries[name] = (p.dtype, tuple(p.shape), off)
+            off += _align(_nbytes(p.shape, p.dtype))
+        self.total = off
+        self.per = _align(-(-off // world))
+        self.lo = rank * self.per
+        self.local = torch.zeros(self.per, dtype=torch.uint8, device=device)
+
+    def nbytes(self, name):
+        dtype, shape, _ = self.entries[name]
+        return _nbytes(shape, dtype)
+
+    @torch.no_grad()
+    def write(self, name, t, sub=None):
+        """Put this rank's bytes of tensor `name` (or of row `sub` of its first dim) from `t`."""
+        dtype, shape, off = self.entries[name]
+        n = _nbytes(shape, dtype)
+        if sub is not None:
+            row = n // shape[0]
+            off, n, shape = off + sub * row, row, shape[1:]
+        lo, hi = max(off, self.lo), min(off + n, self.lo + self.per)
+        if lo >= hi:
+            return
+        b = t.to(dtype).reshape(shape).contiguous().view(-1).view(torch.uint8)
+        self.local[lo - self.lo:hi - self.lo].copy_(b[lo - off:hi - off])
+
+    def overlaps(self, name, sub=None):
+        dtype, shape, off = self.entries[name]
+        n = _nbytes(shape, dtype)
+        if sub is not None:
+            n //= shape[0]
+            off += sub * n
+        return off < self.lo + self.per and self.lo < off + n
+
+    def gather(self, async_op=False):
+        """(full byte buffer, work or None)."""
+        if self.world == 1:
+            return self.local, None
+        full = torch.empty(self.per * self.world, dtype=torch.uint8, device=self.device)
+        work = dist.all_gather_into_tensor(full, self.local, async_op=async_op)
+        return full, work
+
+    def views(self, full):
+        out = {}
+        for name, (dtype, shape, off) in self.entries.items():
+            n = _nbytes(shape, dtype)
+            out[name] = full[off:off + n].view(dtype).view(shape)
+        return out
+
+
+class _Prefetch:
+    """At most one gathered-ahead block (forward: the next one; backward: the previous one)."""
+
+    def __init__(self, shards):
+        self.shards, self.pending = shards, None
+
+    def acquire(self, i, nxt):
+        if self.pending is not None and self.pending[0] == i:
+            _, full, work = self.pending
+            if work is not None:
+                work.wait()
+        else:
+            if self.pending is not None:  # gathered something never used: finish it, drop it
+                if self.pending[2] is not None:
+                    self.pending[2].wait()
+            full, _ = self.shards[i].gather()
+        self.pending = None
+        if nxt is not None and 0 <= nxt < len(self.shards):
+            f, w = self.shards[nxt].gather(async_op=True)
+            self.pending = (nxt, f, w)
+        return self.shards[i].views(full)
+
+
+class _Block(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, streams, trigger, model, i):
+        ctx.rng = model.rng_state()  # before the block: the recompute draws the same dropout masks
+        with torch.no_grad():
+            out = model.run_block(i, streams, nxt=i + 1)
+        ctx.model, ctx.i = model, i
+        ctx.saved = model.stash(streams)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        model, i = ctx.model, ctx.i
+        x = model.unstash(ctx.saved).detach().requires_grad_(True)
+        ctx.saved = None
+        with torch.enable_grad(), model.restore_rng(ctx.rng):
+            out = model.run_block(i, x, nxt=i - 1)
+        torch.autograd.backward(out, grad)
+        return x.grad, None, None, None
+
+
+class ShardedNemoChonk:
+    """Training-time NemoChonk: `module` is the model structure (frozen tensors on `meta` once
+    sharded, LoRA real and replicated on `device`)."""
+
+    def __init__(self, module, rank, world, device, chunk_tokens=2048, offload=None, prefetch=True):
+        self.module, self.cfg = module, module.cfg
+        self.rank, self.world, self.device = rank, world, device
+        self.shards = [BlockShard(b, rank, world, device) for b in module.layers]
+        self.prefetch = _Prefetch(self.shards) if prefetch else None
+        self.offload = offload
+        self.chunk_tokens = chunk_tokens
+        self.embed = self.head = None
+        self.ctx = None
+        self.trigger = torch.ones((), device=device, requires_grad=True)  # makes block 0's backward run
+        self.dropout = any(getattr(m, "lora_dropout", 0) for m in module.modules())
+
+    # ---------------------------------------------------------------- building
+    def _small(self):
+        """Replicated frozen tensors outside the blocks (final readout + norm)."""
+        return {"wide_residual_readout.read_logit": self.module.wide_residual_readout,
+                "norm.weight": self.module.norm}
+
+    def materialize_small(self):
+        for name, mod in self._small().items():
+            leaf = name.rsplit(".", 1)[1]
+            p = getattr(mod, leaf)
+            if p.is_meta:
+                setattr(mod, leaf, torch.nn.Parameter(torch.empty(p.shape, dtype=p.dtype, device=self.device),
+                                                     requires_grad=False))
+
+    def head_weight_name(self):
+        return "tok_embeddings" if self.cfg.tied_embeddings else "output"
+
+    def _vocab(self, local, dtype):
+        return VocabShard.from_local(local, self.cfg.vocab_size, self.rank, self.world,
+                                     chunk_tokens=self.chunk_tokens, dtype=dtype)
+
+    def _set_vocab(self, embed_local, head_local):
+        # the head runs in fp32 (params.json: unemb_logits_in_fp32): bf16 logits would round a
+        # logit of ~20 by ~0.08, which moves the softmax by several percent
+        self.embed = self._vocab(embed_local, torch.bfloat16)
+        self.head = self._vocab(head_local, torch.float32)
+
+    @classmethod
+    @torch.no_grad()
+    def from_module(cls, module, rank, world, device, **kw):
+        """From a materialized model (tests): copies this rank's bytes, then moves the frozen
+        tensors of the blocks to `meta`."""
+        self = cls(module, rank, world, device, **kw)
+        for b, block in enumerate(module.layers):
+            for name, p in block.named_parameters():
+                if not p.requires_grad:
+                    self.shards[b].write(name, p.data)
+        start, rows = row_range(self.cfg.vocab_size, rank, world)
+        self._set_vocab(module.tok_embeddings[start:start + rows].to(device),
+                        module.head_weight()[start:start + rows].to(device))
+        for name, mod in self._small().items():
+            leaf = name.rsplit(".", 1)[1]
+            setattr(mod, leaf, torch.nn.Parameter(getattr(mod, leaf).data.to(device), requires_grad=False))
+        self._drop_frozen()
+        self._lora_to_device()
+        return self
+
+    @classmethod
+    @torch.no_grad()
+    def from_checkpoint(cls, module, path, rank, world, device, **kw):
+        """`module` built on `meta` (LoRA added and materialized). Reads only the tensors whose
+        bytes this rank holds (plus its vocab rows of the embedding / head)."""
+        self = cls(module, rank, world, device, **kw)
+        self.materialize_small()
+        start, rows = row_range(self.cfg.vocab_size, rank, world)
+        vocab_local = {}
+        small = self._small()
+        seen = [set() for _ in self.shards]
+        expert_rows = {}
+
+        def block_of(pname):
+            if not pname.startswith("layers."):
+                return None, pname
+            _, b, rest = pname.split(".", 2)
+            return int(b), rest
+
+        def wanted(pname, slot):
+            b, rest = block_of(pname)
+            if b is None:
+                return True
+            if rest not in self.shards[b].entries:
+                raise KeyError(f"checkpoint tensor -> {pname} has no parameter")
+            return self.shards[b].overlaps(rest, None if slot is None else slot[0])
+
+        for name, pname, slot, load in iter_checkpoint(path, self.cfg, wanted):
+            b, rest = block_of(pname)
+            if b is None:
+                if pname in ("tok_embeddings", "output"):
+                    vocab_local[pname] = load()[start:start + rows].to(device=device)
+                elif pname in small:
+                    mod, leaf = small[pname], pname.rsplit(".", 1)[1]
+                    p = getattr(mod, leaf)
+                    p.copy_(fit_tensor(name, pname, load(), p.shape).to(p.dtype))
+                else:
+                    raise KeyError(f"checkpoint tensor {name} -> {pname} has no parameter")
+                continue
+            t = load()
+            sh = self.shards[b]
+            if slot is not None:
+                if t.dtype != torch.uint8:
+                    raise TypeError(f"{name}: routed experts must be packed MXFP4 (uint8), got {t.dtype}")
+                sh.write(rest, t, sub=slot[0])
+                expert_rows[(b, rest)] = expert_rows.get((b, rest), 0) + 1
+            else:
+                sh.write(rest, fit_tensor(name, pname, t, sh.entries[rest][1]))
+                seen[b].add(rest)
+        # every tensor this rank owns bytes of must have been written
+        missing = []
+        for b, sh in enumerate(self.shards):
+            for rest in sh.entries:
+                if not sh.overlaps(rest):
+                    continue
+                shape = sh.entries[rest][1]
+                if rest.startswith("experts."):
+                    want = sum(sh.overlaps(rest, e) for e in range(shape[0]))
+                    if expert_rows.get((b, rest), 0) != want:
+                        missing.append(f"layers.{b}.{rest} ({expert_rows.get((b, rest), 0)}/{want} experts)")
+                elif rest not in seen[b]:
+                    missing.append(f"layers.{b}.{rest}")
+        head = self.head_weight_name()
+        for need in {"tok_embeddings", head}:
+            if need not in vocab_local:
+                missing.append(need)
+        if missing:
+            raise KeyError(f"rank {rank}: {len(missing)} tensors missing from the checkpoint, e.g. {missing[:5]}")
+        self._set_vocab(vocab_local["tok_embeddings"], vocab_local[head])
+        self._drop_frozen()
+        self._lora_to_device()
+        return self
+
+    def _drop_frozen(self):
+        """Frozen block tensors live in the shards only: the module keeps `meta` placeholders."""
+        for block in self.module.layers:
+            for mod in block.modules():
+                for leaf, p in list(mod._parameters.items()):
+                    if p is not None and not p.requires_grad and not p.is_meta:
+                        mod._parameters[leaf] = torch.nn.Parameter(
+                            torch.empty(p.shape, dtype=p.dtype, device="meta"), requires_grad=False)
+        self.module.tok_embeddings = None
+        if self.module.output is not None:
+            self.module.output = None
+
+    def _lora_to_device(self):
+        for p in self.lora_parameters():
+            p.data = p.data.to(self.device)
+
+    # ---------------------------------------------------------------- params
+    def lora_named_parameters(self):
+        return [(n, p) for n, p in self.module.named_parameters() if p.requires_grad]
+
+    def lora_parameters(self):
+        return [p for _, p in self.lora_named_parameters()]
+
+    def shard_bytes(self):
+        return sum(s.local.numel() for s in self.shards) + sum(
+            v.weight.numel() * v.weight.element_size() for v in (self.embed, self.head))
+
+    # ---------------------------------------------------------------- running
+    def run_block(self, i, streams, nxt):
+        if self.prefetch is not None:
+            params = self.prefetch.acquire(i, nxt)
+        else:
+            full, _ = self.shards[i].gather()
+            params = self.shards[i].views(full)
+        pos, cu, doc = self.ctx
+        return functional_call(self.module.layers[i], params, (streams, pos, cu, doc), strict=False)
+
+    def stash(self, t):
+        return self.offload.pack(t) if self.offload is not None else t
+
+    def unstash(self, packed):
+        return self.offload.unpack(packed) if self.offload is not None else packed
+
+    def rng_state(self):
+        if not (self.dropout and self.module.training):
+            return None
+        cuda = torch.cuda.get_rng_state(self.device) if self.device.type == "cuda" else None
+        return torch.get_rng_state(), cuda
+
+    def restore_rng(self, state):
+        dev = [self.device] if self.device.type == "cuda" else []
+        fork = torch.random.fork_rng(devices=dev, enabled=state is not None)
+        outer = self
+
+        class _Ctx:
+            def __enter__(self):
+                fork.__enter__()
+                if state is not None:
+                    torch.set_rng_state(state[0])
+                    if state[1] is not None:
+                        torch.cuda.set_rng_state(state[1], outer.device)
+
+            def __exit__(self, *a):
+                return fork.__exit__(*a)
+
+        return _Ctx()
+
+    def hidden(self, tokens, pos):
+        """tokens, pos [T] -> final normed hidden [T, D]. With autograd on, gradients reach the
+        LoRA adapters through `_Block`'s recomputing backward."""
+        cu = doc_starts_from_positions(pos)
+        doc = torch.cumsum((pos == 0).int(), 0) - 1
+        self.ctx = (pos, cu, doc)
+        x = self.embed.embed(tokens)
+        streams = x.unsqueeze(1).expand(-1, self.cfg.n_streams, -1).contiguous()
+        grad = torch.is_grad_enabled()
+        for i in range(len(self.shards)):
+            if grad:
+                streams = _Block.apply(streams, self.trigger, self, i)
+            else:
+                streams = self.run_block(i, streams, nxt=i + 1)
+        m = self.module
+        return m.norm(m.wide_residual_readout.read(streams))
+
+    def loss_sum(self, tokens, pos, labels):
+        """(sum of this rank's token losses, its trained-token count). Collective."""
+        h = self.hidden(tokens, pos)
+        return self.head.loss_sum(h, labels)
+
+    def end_step(self):
+        self.ctx = None
+        if self.offload is not None:
+            self.offload.end_step()
+
+
+def materialize_lora(module, seed: int):
+    """LoRA adapters of a `meta`-built model as real fp32 tensors on the CPU, the same on every
+    rank (A: kaiming-uniform from `seed`, in name order; B: zeros)."""
+    g = torch.Generator().manual_seed(seed)
+    for name, mod in module.named_modules():
+        if getattr(mod, "lora_A", None) is None:
+            continue
+        r, n_in = mod.lora_A.shape
+        bound = 1 / math.sqrt(n_in)  # kaiming_uniform_(a=sqrt(5)) on [r, in]
+        a = (torch.rand(r, n_in, generator=g) * 2 - 1) * bound
+        mod.lora_A = torch.nn.Parameter(a)
+        mod.lora_B = torch.nn.Parameter(torch.zeros(mod.lora_B.shape))
+    return module
+
+
+def reference_loss_sum(module, tokens, pos, labels):
+    """Unsharded loss (tests): the plain model, full fp32 logits."""
+    h = module.hidden(tokens, pos)
+    z = F.linear(h.float(), module.head_weight().float())
+    valid = labels != -100
+    lse = torch.logsumexp(z, -1)
+    tgt = z.gather(1, labels.clamp_min(0)[:, None]).squeeze(1)
+    return torch.where(valid, lse - tgt, torch.zeros_like(lse)).sum()

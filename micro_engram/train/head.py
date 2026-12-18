@@ -35,11 +35,30 @@ class VocabShard:
             device=device, dtype=dtype or weight.dtype).clone()
         self.embed_scale = embed_scale
         self.softcap = softcap
+        self._set_chunk(chunk_tokens, chunk_bytes)
+
+    def _set_chunk(self, chunk_tokens, chunk_bytes):
         # tokens per chunk: world * chunk logits [world*c, rows] in fp32 stay under chunk_bytes.
         # From `per` (rows rounded up), NOT this rank's rows: the last rank can hold fewer rows,
         # and every rank must run the same chunks or the collectives deadlock
-        fit = max(64, chunk_bytes // max(1, world * self.per * 4))
+        fit = max(64, chunk_bytes // max(1, self.world * self.per * 4))
         self.chunk = max(1, min(chunk_tokens, fit))
+
+    @classmethod
+    def from_local(cls, local, V, rank, world, chunk_tokens=2048, chunk_bytes=256 << 20, dtype=None):
+        """From this rank's rows only ([rows, d], rows from row_range(V, rank, world)): the full
+        matrix never exists on one GPU. No embedding scale, no softcap."""
+        self = cls.__new__(cls)
+        self.V, self.d = int(V), int(local.shape[1])
+        self.rank, self.world = rank, world
+        self.start, self.rows = row_range(self.V, rank, world)
+        if local.shape[0] != self.rows:
+            raise ValueError(f"rank {rank}: {local.shape[0]} vocab rows given, expected {self.rows}")
+        self.per = -(-self.V // world)
+        self.weight = local.detach().to(dtype or local.dtype).contiguous()
+        self.embed_scale = self.softcap = None
+        self._set_chunk(chunk_tokens, chunk_bytes)
+        return self
 
     @property
     def group(self):
