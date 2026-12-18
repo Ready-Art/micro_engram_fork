@@ -29,8 +29,7 @@ def check(name, err, tol):
     RESULTS.append((name, err <= tol, f"max rel err {err:.1e} (tol {tol:.0e})"))
 
 
-def test_gdp():
-    dev = "cuda"
+def test_gdp(dev="cuda", fast=gdp_chunked):
     T, H, R, K, V = 300, 24, 3, 128, 64
     g0 = torch.Generator(device="cpu").manual_seed(0)
     mk = lambda *s, sc=1.0: (torch.randn(*s, generator=g0) * sc)  # noqa: E731
@@ -41,14 +40,14 @@ def test_gdp():
     grad_out = mk(T, H, V)
 
     def run(fn, device, dtype):
-        ts = [t.to(device, dtype if t is not g and t is not beta else torch.float32).requires_grad_(True)
-              for t in (q, k, v, g, beta)]
+        ts = [t.detach().to(device, dtype if i < 3 else torch.float32).clone().requires_grad_(True)
+              for i, t in enumerate((q, k, v, g, beta))]
         o = fn(*ts, cu.to(device))
         (o.float() * grad_out.to(device)).sum().backward()
         return o.float().cpu(), [t.grad.float().cpu() for t in ts]
 
     o_ref, gr_ref = run(gdp_recurrent, "cpu", torch.float32)
-    o_fla, gr_fla = run(gdp_chunked, dev, torch.bfloat16)
+    o_fla, gr_fla = run(fast, dev, torch.bfloat16)
     check("gdp fla: output (bf16 inputs)", rel(o_fla, o_ref), 2e-2)
     for name, a, b in zip(("dq", "dk", "dv", "dg", "dbeta"), gr_fla, gr_ref):
         check(f"gdp fla: {name}", rel(a, b), 5e-2)
