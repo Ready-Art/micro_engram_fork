@@ -1,0 +1,214 @@
+"""Mistral-format checkpoint (params.json + consolidated*.safetensors) <-> NemoChonk module.
+
+Checkpoint tensors are per sublayer (`layers.<sublayer>.`); the module groups a mixer and its
+FFN into one block (`layers.<block>.`). Loading:
+  * fp8 trunk weights + `qscale_weight` -> bf16 (exact);
+  * `experts.<e>.w{1,2}.weight` / `weight_scale` (packed MXFP4) -> rows of the stacked
+    `experts.w{1,2}_packed` / `_scale` buffers, bytes untouched;
+  * vision encoder, multimodal adapter and MTP layers are skipped (text training).
+Saving writes the same format with a bf16 trunk (no qscale tensors) and the experts' original
+bytes, which llama.cpp's converter (conversion/nemochonk.py) reads as is.
+"""
+import json
+import os
+import re
+
+import torch
+
+from .config import NemoChonkConfig
+from .quant import dequant_fp8_block
+
+SKIP_PREFIXES = ("mtp_", "vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "vision_language_adapter.")
+_EXPERT = re.compile(r"^experts\.(\d+)\.(w1|w2)\.(weight|weight_scale)$")
+_RENAME = (
+    ("attention_connection.reader.read_logit", "attention_connection.read_logit"),
+    ("attention_connection.writer.write_logit", "attention_connection.write_logit"),
+    ("attention_connection.writer.discount.retention_logit", "attention_connection.retention_logit"),
+    ("ffn_connection.reader.read_logit", "ffn_connection.read_logit"),
+    ("ffn_connection.writer.write_logit", "ffn_connection.write_logit"),
+    ("ffn_connection.writer.discount.retention_logit", "ffn_connection.retention_logit"),
+    ("attention.decay.A_log", "attention.A_log"),
+    ("attention.decay.dt_bias", "attention.dt_bias"),
+    ("attention.o_norm.weight", "attention.o_norm"),
+    ("attention.q_conv1d.weight", "attention.q_conv1d"),
+    ("attention.k_conv1d.weight", "attention.k_conv1d"),
+    ("attention.v_conv1d.weight", "attention.v_conv1d"),
+    ("gate.weight", "gate"),
+)
+_RENAME_FWD = dict(_RENAME)
+_RENAME_BWD = {b: a for a, b in _RENAME}
+
+
+def sublayer_to_block(cfg: NemoChonkConfig) -> dict[int, int]:
+    out = {}
+    for b, spec in enumerate(cfg.blocks):
+        out[spec.mixer_sublayer] = b
+        if spec.ffn_sublayer is not None:
+            out[spec.ffn_sublayer] = b
+    return out
+
+
+def ckpt_to_module(name: str, sub2block: dict[int, int]):
+    """Checkpoint name -> (module param name, expert slot or None), or None to skip.
+    Expert slot = (expert id, 'w1'|'w2', 'packed'|'scale')."""
+    if name.startswith(SKIP_PREFIXES) or name.endswith(".qscale_weight"):
+        return None
+    if name in ("tok_embeddings.weight", "output.weight"):
+        return name.removesuffix(".weight"), None
+    if not name.startswith("layers."):
+        return name, None
+    _, idx, rest = name.split(".", 2)
+    prefix = f"layers.{sub2block[int(idx)]}."
+    m = _EXPERT.match(rest)
+    if m:
+        e, w, kind = m.groups()
+        return prefix + f"experts.{w}_{'packed' if kind == 'weight' else 'scale'}", (int(e), w, kind)
+    if rest.startswith("ffn.ffn."):
+        rest = "ffn." + rest.removeprefix("ffn.ffn.")
+    return prefix + _RENAME_FWD.get(rest, rest), None
+
+
+def _shards(path: str) -> dict[str, list[str]]:
+    """shard file -> tensor names, from the index (or every consolidated*.safetensors)."""
+    idx = os.path.join(path, "consolidated.safetensors.index.json")
+    if os.path.exists(idx):
+        out: dict[str, list[str]] = {}
+        for name, f in json.load(open(idx))["weight_map"].items():
+            out.setdefault(f, []).append(name)
+        return out
+    from safetensors import safe_open
+    out = {}
+    for f in sorted(os.listdir(path)):
+        if f.startswith("consolidated") and f.endswith(".safetensors"):
+            with safe_open(os.path.join(path, f), "pt") as h:
+                out[f] = list(h.keys())
+    return out
+
+
+@torch.no_grad()
+def load_checkpoint(model, path: str, wanted=None, device="cpu", strict: bool = True):
+    """Copy the checkpoint into `model`'s parameters (already allocated, any device).
+    `wanted(param_name) -> bool` restricts loading (e.g. to one rank's blocks)."""
+    from safetensors import safe_open
+
+    cfg = model.cfg
+    s2b = sublayer_to_block(cfg)
+    params = dict(model.named_parameters())
+    loaded: set[str] = set()
+    expert_rows: dict[str, int] = {}
+    for shard, names in _shards(path).items():
+        with safe_open(os.path.join(path, shard), "pt", device=str(device)) as h:
+            keys = set(h.keys())
+            for name in names:
+                target = ckpt_to_module(name, s2b)
+                if target is None:
+                    continue
+                pname, slot = target
+                if wanted is not None and not wanted(pname):
+                    continue
+                if pname not in params:
+                    if strict:
+                        raise KeyError(f"checkpoint tensor {name} -> {pname} has no parameter")
+                    continue
+                p = params[pname]
+                t = h.get_tensor(name)
+                if slot is not None:
+                    if t.dtype != torch.uint8:
+                        raise TypeError(f"{name}: routed experts must be packed MXFP4 (uint8), got {t.dtype}")
+                    p[slot[0]].copy_(t)
+                    expert_rows[pname] = expert_rows.get(pname, 0) + 1
+                    continue
+                q = name.removesuffix("weight") + "qscale_weight"
+                if t.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                    if q not in keys:
+                        raise KeyError(f"{name} is fp8 but {q} is not in the same shard")
+                    t = dequant_fp8_block(t, h.get_tensor(q))
+                if t.shape != p.shape:
+                    if t.numel() == p.numel() and pname.endswith("_conv1d"):
+                        t = t.reshape(p.shape)  # tolerate [C, 1, W]; the release stores [C, W]
+                    else:
+                        raise ValueError(f"{name}: shape {tuple(t.shape)} != {pname} {tuple(p.shape)}")
+                p.copy_(t.to(p.dtype))
+                loaded.add(pname)
+    for pname, n in expert_rows.items():
+        if n != params[pname].shape[0]:
+            raise ValueError(f"{pname}: {n} experts loaded, expected {params[pname].shape[0]}")
+        loaded.add(pname)
+    if strict:
+        missing = [n for n, p in params.items() if not n.endswith(("lora_A", "lora_B"))
+                   and n not in loaded and (wanted is None or wanted(n))]
+        if missing:
+            raise KeyError(f"{len(missing)} parameters missing from the checkpoint, e.g. {missing[:5]}")
+    return loaded
+
+
+def module_to_ckpt(model) -> dict[str, torch.Tensor]:
+    """The module as Mistral-format tensors: bf16 trunk (LoRA merged), MXFP4 experts per expert."""
+    cfg = model.cfg
+    out: dict[str, torch.Tensor] = {}
+    block2sub = []
+    for spec in cfg.blocks:
+        block2sub.append((spec.mixer_sublayer, spec.ffn_sublayer))
+    mixer_side = ("attention_norm", "attention_connection", "attention.")
+    lin_weights = {}
+    for mname, mod in model.named_modules():
+        if hasattr(mod, "merged_weight"):
+            lin_weights[mname + ".weight"] = mod.merged_weight()
+    for pname, p in model.named_parameters():
+        if pname.endswith(("lora_A", "lora_B")):
+            continue
+        t = lin_weights.get(pname, p.detach())
+        if pname in ("tok_embeddings", "output"):
+            out[pname + ".weight"] = t.contiguous()
+            continue
+        if not pname.startswith("layers."):
+            out[pname] = t.contiguous()
+            continue
+        _, b, rest = pname.split(".", 2)
+        mix, ffn = block2sub[int(b)]
+        sub = mix if rest.startswith(mixer_side) else ffn
+        if rest.startswith("experts."):
+            w, kind = rest.removeprefix("experts.").split("_")
+            suffix = "weight" if kind == "packed" else "weight_scale"
+            for e in range(t.shape[0]):
+                out[f"layers.{sub}.experts.{e}.{w}.{suffix}"] = t[e].contiguous()
+            continue
+        if rest.startswith("ffn."):
+            rest = "ffn.ffn." + rest.removeprefix("ffn.")
+        rest = _RENAME_BWD.get(rest, rest)
+        out[f"layers.{sub}.{rest}"] = t.contiguous()
+    return out
+
+
+def save_checkpoint(model, path: str, params: dict, shard_bytes: int = 5 << 30, extra: dict | None = None):
+    """Write params.json + consolidated-NNNNN.safetensors (+ index). `params` is the original
+    params.json dict; its `quantization` block is dropped (the trunk is bf16 now)."""
+    from safetensors.torch import save_file
+
+    os.makedirs(path, exist_ok=True)
+    tensors = module_to_ckpt(model)
+    if extra:
+        tensors.update(extra)
+    p = dict(params)
+    p.pop("quantization", None)
+    with open(os.path.join(path, "params.json"), "w") as f:
+        json.dump(p, f, indent=2)
+    shards, cur, size = [], {}, 0
+    for name in sorted(tensors):
+        t = tensors[name].cpu()
+        n = t.numel() * t.element_size()
+        if cur and size + n > shard_bytes:
+            shards.append(cur)
+            cur, size = {}, 0
+        cur[name], size = t, size + n
+    if cur:
+        shards.append(cur)
+    weight_map, total = {}, 0
+    for i, sh in enumerate(shards):
+        fname = f"consolidated-{i + 1:05d}-of-{len(shards):05d}.safetensors"
+        save_file(sh, os.path.join(path, fname))
+        for name, t in sh.items():
+            weight_map[name] = fname
+            total += t.numel() * t.element_size()
+    with open(os.path.join(path, "consolidated.safetensors.index.json"), "w") as f:
+        json.dump({"metadata": {"total_size": total}, "weight_map": weight_map}, f, indent=2)
