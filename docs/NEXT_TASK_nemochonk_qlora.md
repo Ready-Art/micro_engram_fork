@@ -111,6 +111,7 @@ coherent. Go.
 | nemochonk/train.py | config (pydantic, unknown keys are errors), data-parallel loop: loss sum / global trained tokens, LoRA grads all-reduced, AdamW (fused), cosine/linear/constant schedules, checkpoints (adapter + optimizer + scheduler, `trainer_state.json` last), auto-resume, `profile_step`, wandb. |
 | nemochonk/zero.py | AdamW with its state sharded over the GPUs (ZeRO-1): LoRA in one flat fp32 buffer, grads accumulate in place into a flat buffer, reduce-scatter -> global-norm clip -> AdamW on this rank's slice -> all-gather. == torch AdamW on the summed gradient; checkpoints hold the full state (resume on any GPU count). At r=128: 4.3 -> 1.4 + 2.9/world GiB per GPU. |
 | inspect_nemochonk_data.py | the exact samples a config trains on (same code, same cache), special tokens visible, trained tokens green (terminal) or highlighted (`--html`), plus a summary (trained %, lengths, samples with [THINK]). |
+| merge_lora.py (owner's usual command) | detects a NemoChonk adapter (`"format": "micro_engram.nemochonk.lora"` in adapter_config.json) and calls merge_nemochonk_lora.merge; `--scale` honored; PEFT adapters unchanged. |
 | merge_nemochonk_lora.py | base + adapter -> Mistral folder (bf16 trunk, original MXFP4 bytes) for llama.cpp's converter; ~57 GB CPU RAM. |
 | configs/nemochonk_lora.yaml | example run. |
 

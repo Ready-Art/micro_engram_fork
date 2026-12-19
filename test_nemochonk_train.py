@@ -412,6 +412,47 @@ def test_train():
         check("merge: every adapted weight == bf16(W + scale * B @ A)", not bad_t and changed == len(targets),
               f"{len(targets)} targets, {changed} changed, wrong: {bad_t[:3]}")
         check("merge: every other tensor == the base's", not bad_o, f"differ: {bad_o[:3]}")
+        # the owner's usual command: merge_lora.py detects the NemoChonk adapter
+        import subprocess
+
+        from safetensors.torch import load_file
+        from test_merge_lora import STUB
+
+        stub = os.path.join(root, "stub")
+        os.makedirs(stub)
+        open(os.path.join(stub, "logbar.py"), "w").write(STUB)
+        open(os.path.join(stub, "peft.py"), "w").write("")
+        open(os.path.join(stub, "huggingface_hub.py"), "w").write("def snapshot_download(**k): raise RuntimeError\n")
+        env = dict(os.environ, PYTHONPATH=stub + os.pathsep + os.environ.get("PYTHONPATH", ""))
+
+        def tensors(folder):
+            out = {}
+            for f in sorted(os.listdir(folder)):
+                if f.endswith(".safetensors"):
+                    out.update(load_file(os.path.join(folder, f)))
+            return out
+
+        direct = tensors(merged_dir)
+        for sc in ("1", "2"):
+            out_dir = os.path.join(root, f"merge_lora_x{sc}")
+            r = subprocess.run([sys.executable, os.path.join(HERE, "merge_lora.py"), release, os.path.join(root, "a"),
+                                out_dir] + (["--scale", sc] if sc != "1" else []),
+                               env=env, capture_output=True, text=True, timeout=600)
+            if r.returncode:
+                check(f"merge_lora.py x{sc} ran", False, (r.stdout + r.stderr)[-800:])
+                continue
+            got = tensors(out_dir)
+            if sc == "1":
+                same = set(got) == set(direct) and all(torch.equal(got[k], direct[k]) for k in direct)
+                check("merge_lora.py: a NemoChonk adapter is detected and merged == merge_nemochonk_lora",
+                      same, f"{len(got)} tensors")
+            else:
+                base_t = tensors(release)
+                k = next(n for n in direct if n.endswith("attention.wq.weight") and not torch.equal(direct[n], base_t[n]))
+                d1 = direct[k].float() - base_t[k].float()
+                d2 = got[k].float() - base_t[k].float()
+                ratio = float((d2 * d1).sum() / (d1 * d1).sum())
+                check("merge_lora.py --scale 2 doubles the LoRA update", abs(ratio - 2) < 0.05, f"{ratio:.3f} ({k})")
         check("merge: tekken.json copied", os.path.isfile(os.path.join(merged_dir, "tekken.json")))
         _ = load_adapter_into
 

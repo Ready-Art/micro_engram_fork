@@ -5,6 +5,9 @@ reads as is:
 
     python merge_nemochonk_lora.py /path/to/NemoChonk-Nano-95B-A7B-Preview /path/to/run_or_checkpoint /path/to/out
 
+merge_lora.py (the owner's usual merge command) detects a NemoChonk adapter and calls this, so
+`python merge_lora.py <base> <adapter> <out> [--scale N]` works the same.
+
 Needs the whole model in CPU RAM (~57 GB). tekken.json (and the other small files) are copied.
 """
 import argparse
@@ -23,7 +26,8 @@ from micro_engram.nemochonk.model import NemoChonk  # noqa: E402
 from micro_engram.nemochonk.train import ADAPTER_CONFIG, load_adapter_into  # noqa: E402
 
 
-def merge(base, adapter, out):
+def merge(base, adapter, out, scale=1.0):
+    """`scale`: extra multiplier on the LoRA update (merge_lora.py's --scale)."""
     with open(os.path.join(adapter, ADAPTER_CONFIG)) as f:
         ac = json.load(f)
     with open(os.path.join(base, "params.json")) as f:
@@ -32,6 +36,10 @@ def merge(base, adapter, out):
     load_checkpoint(model, base)
     add_lora(model, ac["lora_groups"], r=ac["r"], alpha=ac["alpha"], rslora=ac.get("rslora", False))
     load_adapter_into([(n, p) for n, p in model.named_parameters() if n.endswith(("lora_A", "lora_B"))], adapter)
+    if scale != 1.0:
+        for m in model.modules():
+            if getattr(m, "lora_A", None) is not None:
+                m.lora_scale *= scale
     with torch.no_grad():
         save_checkpoint(model, out, params)
     for f in os.listdir(base):

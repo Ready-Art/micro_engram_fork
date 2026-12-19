@@ -10,6 +10,9 @@
 #   - Stacked MoE expert tensors stored as [E, in, out] (Gemma 4)
 #   - RSLoRA scale (read directly from adapter_config.json)
 #   - target_parameters (PEFT >=0.14 direct parameter targeting for MoE experts)
+#   - NemoChonk (Mistral 5 preview) adapters from micro_engram.nemochonk.train: detected from
+#     adapter_config.json ("format": "micro_engram.nemochonk.lora") and merged by
+#     merge_nemochonk_lora.py into a Mistral-format folder (same command line)
 #   - base params trained next to the LoRA by the micro_engram Axolotl plugin
 #     (qlora_port_train_embeddings / qlora_port_train_value_res_lambda): the
 #     micro_engram_base_params.rank*.{safetensors,json} files REPLACE those base tensors.
@@ -74,6 +77,34 @@ lora_path   = resolve_path(args.lora_path)
 output_path = Path(args.output_path)
 os.makedirs(output_path, exist_ok=True)
 device = 'cuda' if args.gpu else 'cpu'
+
+
+# -- NemoChonk (Mistral 5 preview) adapters ------------------------------
+# micro_engram.nemochonk.train writes its own adapter format (not PEFT) for a Mistral-format base
+# (params.json + consolidated*.safetensors, MXFP4 experts). Same command, different merge: the
+# output is a Mistral folder (bf16 trunk, the experts' original MXFP4 bytes) for llama.cpp's converter.
+def _is_nemochonk_adapter(folder: Path) -> bool:
+    cfg_file = folder / 'adapter_config.json'
+    if not cfg_file.is_file():
+        return False
+    with open(cfg_file) as f:
+        return json.load(f).get('format') == 'micro_engram.nemochonk.lora'
+
+
+if _is_nemochonk_adapter(lora_path):
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from merge_nemochonk_lora import merge as merge_nemochonk
+
+    if args.gpu:
+        log.info("NemoChonk adapter: --gpu ignored (the merge runs on the CPU, ~57 GB of RAM)")
+    if args.base_params or args.no_base_params:
+        log.info("NemoChonk adapter: --base-params / --no-base-params do not apply (only LoRA trains)")
+    log.info(f"NemoChonk adapter ({lora_path}): merging into the Mistral-format base {input_path}"
+             + (f", LoRA scale x{args.scale}" if args.scale != 1.0 else ""))
+    merge_nemochonk(str(input_path), str(lora_path), str(output_path), scale=args.scale)
+    log.info(f"Done: {output_path} (Mistral format: convert with llama.cpp's convert_hf_to_gguf.py)")
+    raise SystemExit(0)
 
 
 # -- Scale factor ------------------------------

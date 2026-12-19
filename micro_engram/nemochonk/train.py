@@ -10,7 +10,7 @@ divided by the trained tokens of the whole optimizer step (all micro-batches, al
 
 Checkpoints: output_dir/checkpoint-N/ (adapter + optimizer + scheduler + trainer_state.json,
 written last); the final adapter in output_dir/. Merge it into the base with
-merge_nemochonk_lora.py (Mistral folder out, for llama.cpp's converter).
+merge_lora.py (detects the NemoChonk adapter; Mistral folder out, for llama.cpp's converter).
 """
 import json
 import logging
@@ -389,7 +389,7 @@ class Trainer:
         if self.rank == 0:
             save_adapter(self.model, cfg, cfg.output_dir)
             _log0(f"[nemochonk] done: adapter in {cfg.output_dir}; merge it with "
-                  f"python merge_nemochonk_lora.py {cfg.base_model} {cfg.output_dir} <out dir>")
+                  f"python merge_lora.py {cfg.base_model} {cfg.output_dir} <out dir>")
             if self.wandb:
                 self.wandb.finish()
         dist.barrier()
