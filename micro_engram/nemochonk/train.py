@@ -272,11 +272,13 @@ class Trainer:
         self.model = build_model(cfg, self.rank, self.world, self.device, offload)
         self.model.module.train()
         self.params = self.model.lora_parameters()
-        fused = self.device.type == "cuda"
-        decay = [p for n, p in self.model.lora_named_parameters()]
-        self.opt = torch.optim.AdamW([{"params": decay, "weight_decay": cfg.weight_decay}], lr=cfg.learning_rate,
-                                     betas=(cfg.adam_beta1, cfg.adam_beta2), eps=cfg.adam_epsilon,
-                                     **({"fused": True} if fused else {}))
+        from .zero import ShardedAdamW
+
+        # LoRA replicated (every rank runs every adapter), its AdamW state sharded (ZeRO-1)
+        self.zero = ShardedAdamW(self.model.lora_named_parameters(), self.rank, self.world, lr=cfg.learning_rate,
+                                 betas=(cfg.adam_beta1, cfg.adam_beta2), eps=cfg.adam_epsilon,
+                                 weight_decay=cfg.weight_decay, device=self.device)
+        self.opt = self.zero.opt
         self.total_steps = self._count_steps()
         warm = cfg.warmup_steps if cfg.warmup_steps is not None else (
             math.ceil(cfg.warmup_ratio * self.total_steps) if cfg.warmup_ratio else 0)
@@ -289,9 +291,12 @@ class Trainer:
             f = lr_lambda(cfg.lr_scheduler, warm, self.total_steps, cfg.cosine_min_lr_ratio)
         self.sched = torch.optim.lr_scheduler.LambdaLR(self.opt, f)
         n_lora = sum(p.numel() for p in self.params)
+        opt_gib = 2 * self.zero.per * 4 / 2**30
         _log0(f"[nemochonk] loaded in {time.time() - t0:.0f} s; base on this GPU: "
               f"{self.model.shard_bytes() / 2**30:.2f} GiB (1/{self.world} of the blocks + its vocab rows); "
-              f"LoRA r={cfg.lora_r} on {', '.join(cfg.lora_groups)}: {n_lora / 1e6:.1f}M params (replicated)")
+              f"LoRA r={cfg.lora_r}{' (rsLoRA)' if cfg.peft_use_rslora else ''} on {', '.join(cfg.lora_groups)}: "
+              f"{n_lora / 1e6:.1f}M params (replicated, {2 * n_lora * 4 / 2**30:.2f} GiB with grads), "
+              f"AdamW state sharded: {opt_gib:.2f} GiB on this GPU")
         _log0(f"[nemochonk] {len(self.samples):,} samples, {len(self.plan.bins(0)):,} rows of {cfg.sequence_len} "
               f"tokens, {self.plan.per_step} rows per step, {self.total_steps} steps; warmup {warm}")
         if self.device.type == "cuda":
@@ -328,30 +333,13 @@ class Trainer:
             self.model.end_step()
             loss += total.detach()
         dist.all_reduce(loss)
-        self._reduce_grads()
-        norm = torch.nn.utils.clip_grad_norm_(self.params, self.cfg.max_grad_norm or float("inf"))
         lr = self.opt.param_groups[0]["lr"]
-        self.opt.step()
-        self.opt.zero_grad(set_to_none=True)
+        norm = self.zero.step(self.cfg.max_grad_norm)  # reduce-scatter, clip, AdamW on this rank's slice, all-gather
+        self.zero.zero_grad()
         self.sched.step()
         mean = float(loss / count)
         return {"loss": mean, "ppl": math.exp(min(mean, 50.0)), "grad_norm": float(norm),
                 "learning_rate": lr, "tokens": int(count)}
-
-    def _reduce_grads(self):
-        """Each rank's gradient is of its tokens' loss / the step's global token count: sum them."""
-        for p in self.params:
-            if p.grad is None:
-                p.grad = torch.zeros_like(p)
-        if self.world == 1:
-            return
-        flat = torch.cat([p.grad.reshape(-1) for p in self.params])
-        dist.all_reduce(flat)
-        k = 0
-        for p in self.params:
-            n = p.numel()
-            p.grad.copy_(flat[k:k + n].view_as(p))
-            k += n
 
     # ------------------------------------------------------------------ loop
     def train(self):
@@ -467,9 +455,10 @@ class Trainer:
     def save_checkpoint(self):
         cfg = self.cfg
         folder = os.path.join(cfg.output_dir, f"checkpoint-{self.global_step}")
-        if self.rank == 0:  # adapters and optimizer are replicated: rank 0 has everything
+        opt_state = self.zero.state_dict()  # collective: gathers the optimizer slices
+        if self.rank == 0:  # adapters are replicated, the full optimizer state is gathered: rank 0 writes
             save_adapter(self.model, cfg, folder)
-            torch.save({"optimizer": self.opt.state_dict(), "scheduler": self.sched.state_dict(),
+            torch.save({"optimizer": opt_state, "scheduler": self.sched.state_dict(),
                         "rng": torch.get_rng_state()}, os.path.join(folder, OPTIM_FILE))
             with open(os.path.join(folder, STATE_FILE), "w") as f:
                 json.dump({"global_step": self.global_step, "epoch": self.epoch, "step_in_epoch": self.step_in_epoch,
@@ -499,7 +488,7 @@ class Trainer:
             raise ValueError(f"{ckpt} was not written by micro_engram.nemochonk.train")
         load_adapter_into(self.model.lora_named_parameters(), ckpt)
         blob = torch.load(os.path.join(ckpt, OPTIM_FILE), map_location="cpu", weights_only=False)
-        self.opt.load_state_dict(blob["optimizer"])
+        self.zero.load_state_dict(blob["optimizer"])
         self.sched.load_state_dict(blob["scheduler"])
         for g in self.opt.param_groups:  # the YAML's LR wins (so it can change on resume)
             g["initial_lr"] = self.cfg.learning_rate

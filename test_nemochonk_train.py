@@ -535,8 +535,110 @@ def test_config():
                   got == "[THINK]He is a mudwing.[/THINK]Always!</s>", repr(got))
 
 
+# --------------------------------------------------------------------------- zero (sharded AdamW state)
+def _zero_case(seed=0):
+    g = torch.Generator().manual_seed(seed)
+    shapes = [(4, 7), (5,), (3, 3), (11, 2)]  # 61 elements: does not split evenly over 2 or 3 ranks
+    init = [torch.randn(s, generator=g) for s in shapes]
+    grads = [[[torch.randn(s, generator=g) for s in shapes] for _ in range(3)] for _ in range(4)]  # step, rank, tensor
+    return shapes, init, grads
+
+
+def _zero_ref(steps, wd=0.1, clip=0.5):
+    shapes, init, grads = _zero_case()
+    ps = [torch.nn.Parameter(t.clone()) for t in init]
+    opt = torch.optim.AdamW(ps, lr=0.05, betas=(0.9, 0.99), eps=1e-8, weight_decay=wd)
+    norms = []
+    for st in range(steps):
+        for i, p in enumerate(ps):
+            p.grad = sum(grads[st][r][i] for r in range(3))  # 3 data-parallel ranks, summed
+        norms.append(float(torch.nn.utils.clip_grad_norm_(ps, clip)))
+        opt.step()
+    return [p.detach() for p in ps], norms
+
+
+def worker_zero(rank, world, port, q, ckpt):
+    try:
+        _init(rank, world, port)
+        from micro_engram.nemochonk.zero import ShardedAdamW
+
+        shapes, init, grads = _zero_case()
+
+        def make(start):
+            ps = [torch.nn.Parameter(t.clone()) for t in start]
+            z = ShardedAdamW([(f"p{i}", p) for i, p in enumerate(ps)], rank, world, lr=0.05, betas=(0.9, 0.99),
+                             eps=1e-8, weight_decay=0.1, device=torch.device("cpu"))
+            return ps, z
+
+        def run(ps, z, steps):
+            norms = []
+            for st in steps:
+                z.zero_grad()
+                # this rank's share of the 3 reference ranks' gradients, accumulated like autograd does
+                for r in range(3):
+                    if r % world == rank:
+                        for i, p in enumerate(ps):
+                            p.grad.add_(grads[st][r][i])  # in place, as AccumulateGrad
+                norms.append(float(z.step(0.5)))
+            return norms
+
+        out = {}
+        if ckpt is None:  # 4 steps in one go, and the state after 2 steps
+            ps, z = make(init)
+            n = run(ps, z, [0, 1])
+            sd = z.state_dict()
+            mid = [p.detach().clone() for p in ps]
+            n += run(ps, z, [2, 3])
+            out = {"params": [p.detach().numpy().copy() for p in ps], "norms": n, "bytes": z.state_bytes(),
+                   "sd": {k: (v.numpy() if torch.is_tensor(v) else v) for k, v in sd.items()},
+                   "mid": [t.numpy() for t in mid]}
+        else:  # resume the 2-step state on another number of ranks
+            start = [torch.from_numpy(t) for t in ckpt["mid"]]
+            ps, z = make(start)
+            z.load_state_dict({k: (torch.from_numpy(v) if hasattr(v, "dtype") else v) for k, v in ckpt["sd"].items()})
+            run(ps, z, [2, 3])
+            out = {"params": [p.detach().numpy().copy() for p in ps]}
+        q.put((rank, out, None))
+    except Exception:
+        q.put((rank, None, traceback.format_exc()))
+
+
+def _spawn(fn, world, port, *args):
+    q = mp.get_context("spawn").SimpleQueue()
+    ctx = mp.spawn(fn, args=(world, port, q) + args, nprocs=world, join=False)
+    res = sorted([q.get() for _ in range(world)], key=lambda r: r[0])
+    ctx.join()
+    return res
+
+
+def test_zero():
+    ref, ref_norms = _zero_ref(4)
+    res = _spawn(worker_zero, 3, 29750, None)
+    for rank, r, err in res:
+        if err:
+            check(f"zero: rank {rank} ran", False, err)
+            return
+    r0 = res[0][1]
+    worst = max(max_rel(torch.from_numpy(a), b) for a, b in zip(r0["params"], ref))
+    check("zero: sharded AdamW == torch AdamW on the summed gradient (clip 0.5, weight decay 0.1, 4 steps)",
+          worst < 1e-6, f"max rel {worst:.1e}")
+    check("zero: global grad norm == clip_grad_norm_'s", max(abs(a - b) / b for a, b in zip(r0["norms"], ref_norms)) < 1e-5,
+          f"{[round(x, 4) for x in r0['norms']]} vs {[round(x, 4) for x in ref_norms]}")
+    same = all((res[k][1]["params"][i] == r0["params"][i]).all() for k in range(3) for i in range(len(ref)))
+    check("zero: every rank holds the same updated adapters", same)
+    full = 2 * 61 * 4
+    check("zero: each rank keeps 1/3 of the Adam state", r0["bytes"] <= full / 3 + 64, f"{r0['bytes']} of {full} bytes (+step)")
+    res2 = _spawn(worker_zero, 2, 29760, {"sd": r0["sd"], "mid": r0["mid"]})
+    for rank, r, err in res2:
+        if err:
+            check(f"zero: resume rank {rank} ran", False, err)
+            return
+    worst = max(max_rel(torch.from_numpy(a), b) for a, b in zip(res2[0][1]["params"], ref))
+    check("zero: state saved on 3 ranks, resumed on 2 == 4 steps in one go", worst < 1e-6, f"max rel {worst:.1e}")
+
+
 def main():
-    which = sys.argv[1:] or ["shard", "load", "data", "config", "train"]
+    which = sys.argv[1:] or ["shard", "load", "zero", "data", "config", "train"]
     for w in which:
         globals()[f"test_{w}"]()
     bad = 0
