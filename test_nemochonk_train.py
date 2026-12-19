@@ -332,7 +332,8 @@ def worker_train(rank, world, port, root, release, q):
 
         res = {}
         # a: 8 steps in one go (checkpoint at 4)
-        t = Trainer(load_config(train_cfg(root, release, os.path.join(root, "a"), save_steps=4)))
+        t = Trainer(load_config(train_cfg(root, release, os.path.join(root, "a"), save_steps=4, profile_step=2,
+                                          ddp_timeout=600)))
         t.build()
         t.train()
         res["a_log"] = [json.loads(x)["loss"] for x in open(os.path.join(root, "a", "train_log.jsonl"))] if rank == 0 else None
@@ -381,6 +382,9 @@ def test_train():
               f"{moved} moved")
         worst = max(max_rel(r0["b"][k], r0["a"][k]) for k in r0["a"])
         check("train: stop at step 4 + resume == 8 steps in one go", worst == 0, f"max rel diff {worst:.1e}")
+        prof = sorted(os.listdir(os.path.join(root, "a", "profile")))
+        check("train: profile_step writes rank 0's kernel table only (no multi-GB timeline by default)",
+              prof == ["rank0_step2.txt"], str(prof))
         ckpts = sorted(os.listdir(os.path.join(root, "a")))
         check("train: checkpoints + final adapter written",
               {"checkpoint-4", "checkpoint-8", "adapter_model.safetensors", "adapter_config.json"} <= set(ckpts),

@@ -81,7 +81,9 @@ class NemoChonkTrainConfig(BaseModel):
     auto_resume_from_checkpoints: bool = True
     resume_from_checkpoint: Optional[str] = None
     logging_steps: int = 1
-    profile_step: Optional[int] = None                # torch.profiler on this step -> output_dir/profile/
+    profile_step: Optional[int] = None                # torch.profiler on this step (rank 0) -> output_dir/profile/*.txt
+    profile_trace: bool = False                       # also the chrome-trace timeline (.json, several GB for a long step)
+    ddp_timeout: int = 7200                           # s a collective may wait (rank 0 writing a save / profile)
     wandb_project: Optional[str] = None
     wandb_name: Optional[str] = None
     wandb_entity: Optional[str] = None
@@ -160,7 +162,7 @@ def _log0(msg):
         LOG.warning(msg)
 
 
-def setup_dist():
+def setup_dist(timeout_s=None):
     rank, world = int(os.environ.get("RANK", 0)), int(os.environ.get("WORLD_SIZE", 1))
     local = int(os.environ.get("LOCAL_RANK", 0))
     cuda = torch.cuda.is_available() and os.environ.get("MICRO_ENGRAM_CPU") != "1"
@@ -170,7 +172,13 @@ def setup_dist():
     if not dist.is_initialized():
         os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
         os.environ.setdefault("MASTER_PORT", "29500")
-        dist.init_process_group("nccl" if cuda else "gloo", rank=rank, world_size=world,
+        import datetime
+
+        if timeout_s:
+            kw_t = {"timeout": datetime.timedelta(seconds=timeout_s)}
+        else:
+            kw_t = {}
+        dist.init_process_group("nccl" if cuda else "gloo", rank=rank, world_size=world, **kw_t,
                                 **({"device_id": device} if cuda else {}))
     return dist.get_rank(), dist.get_world_size(), device
 
@@ -251,7 +259,7 @@ def load_adapter_into(named_params, folder):
 class Trainer:
     def __init__(self, cfg):
         self.cfg = cfg
-        self.rank, self.world, self.device = setup_dist()
+        self.rank, self.world, self.device = setup_dist(cfg.ddp_timeout)
         self.global_step = self.epoch = self.step_in_epoch = 0
         self.wandb = None
         self.pbar = None
@@ -397,23 +405,30 @@ class Trainer:
     def _profiled_step(self, micro):
         from torch.profiler import ProfilerActivity, profile
 
+        # Rank 0 only: a step records millions of events (the per-expert loop), held in RAM by every
+        # profiling process; 6 of them pushed the server into swap (2026-12-19). The others just train.
+        if self.rank != 0:
+            return self.train_step(micro)
         acts = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if self.device.type == "cuda" else [])
         with profile(activities=acts, record_shapes=False) as prof:
             logs = self.train_step(micro)
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
-        if self.rank == 0:
-            folder = os.path.join(self.cfg.output_dir, "profile")
-            os.makedirs(folder, exist_ok=True)
-            base = os.path.join(folder, f"rank0_step{self.global_step + 1}")
-            try:
+        folder = os.path.join(self.cfg.output_dir, "profile")
+        os.makedirs(folder, exist_ok=True)
+        base = os.path.join(folder, f"rank0_step{self.global_step + 1}")
+        t0 = time.time()
+        try:
+            key = "cuda_time_total" if self.device.type == "cuda" else "cpu_time_total"
+            with open(base + ".txt", "w") as f:
+                f.write(prof.key_averages().table(sort_by=key, row_limit=60))
+            if self.cfg.profile_trace:  # the timeline: several GB for a step this long
                 prof.export_chrome_trace(base + ".json")
-                key = "cuda_time_total" if self.device.type == "cuda" else "cpu_time_total"
-                with open(base + ".txt", "w") as f:
-                    f.write(prof.key_averages().table(sort_by=key, row_limit=50))
-                LOG.warning(f"[nemochonk] profile written: {base}.txt (top kernels), {base}.json (timeline)")
-            except Exception as e:  # noqa: BLE001
-                LOG.warning(f"[nemochonk] writing the profile failed (training continues): {e}")
+            LOG.warning(f"[nemochonk] profile written in {time.time() - t0:.0f} s: {base}.txt (top kernels)"
+                        + (f", {base}.json (timeline)" if self.cfg.profile_trace else ""))
+        except Exception as e:  # noqa: BLE001
+            LOG.warning(f"[nemochonk] writing the profile failed (training continues): {e}")
+        del prof
         return logs
 
     def _memory(self):
