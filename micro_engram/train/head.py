@@ -92,6 +92,27 @@ def _gather(x, group, world):
     return out
 
 
+class _tf32:
+    """TF32 matmuls inside, for a head whose fp32 weight and inputs hold bf16 values (NemoChonk's
+    `tf32` VocabShard): TF32 keeps 10 mantissa bits, so those products are exact and accumulate in
+    fp32, ~5x faster than fp32 on Ampere. The global flag is restored on exit (the router's real
+    fp32 weights elsewhere must not run in TF32)."""
+
+    def __init__(self, on):
+        self.on = bool(on) and torch.cuda.is_available()
+
+    def __enter__(self):
+        if self.on:
+            self.prev = torch.backends.cuda.matmul.allow_tf32
+            torch.backends.cuda.matmul.allow_tf32 = True
+        return self
+
+    def __exit__(self, *a):
+        if self.on:
+            torch.backends.cuda.matmul.allow_tf32 = self.prev
+        return False
+
+
 def _chunk_logits(h, w, softcap):
     """fp32 logits of a chunk against this GPU's vocab rows, softcapped in place (one fp32
     buffer; the bf16 matmul result is freed right away)."""
@@ -113,7 +134,8 @@ class _VocabParallelCE(torch.autograd.Function):
             b = min(N, a + c)
             H = _gather(h_local[a:b], group, world)                # [world*n, d], rank-major
             L = _gather(labels[a:b].contiguous(), group, world)    # [world*n]
-            z = _chunk_logits(H, w, shard.softcap)                  # [world*n, rows]
+            with _tf32(getattr(shard, "tf32", False)):
+                z = _chunk_logits(H, w, shard.softcap)              # [world*n, rows]
             m = z.max(dim=1).values
             loc = L - shard.start
             mine = (L != IGNORE) & (loc >= 0) & (loc < shard.rows)
@@ -156,7 +178,8 @@ class _VocabParallelCE(torch.autograd.Function):
             H = _gather(h_local[a:b], group, world)
             L = _gather(labels[a:b].contiguous(), group, world)
             # softmax over the whole vocab (this GPU's columns), built in place in one fp32 buffer
-            p = _chunk_logits(H, w, shard.softcap)
+            with _tf32(getattr(shard, "tf32", False)):
+                p = _chunk_logits(H, w, shard.softcap)
             cap = None
             if shard.softcap:
                 # d/dx softcap*tanh(x/softcap) = 1 - tanh^2 = 1 - (logit/softcap)^2, from the logits
@@ -177,7 +200,8 @@ class _VocabParallelCE(torch.autograd.Function):
                 # trainable head (axolotl_port): this GPU's rows' gradient over every GPU's tokens of
                 # the chunk, already complete (no reduction needed); fp32 accumulation
                 dW.add_((p.to(w.dtype).t() @ H).float())
-            dH = (p.to(w.dtype) @ w).float()                       # [world*n, d], this GPU's vocab part
+            with _tf32(getattr(shard, "tf32", False)):  # p rounded to 10 bits: below dH's bf16 rounding
+                dH = (p.to(w.dtype) @ w).float()                   # [world*n, d], this GPU's vocab part
             if world > 1:
                 out = torch.empty(n, shard.d, dtype=torch.float32, device=dH.device)
                 scatter = getattr(dist, "reduce_scatter_single", None) or dist.reduce_scatter_tensor  # renamed

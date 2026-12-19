@@ -111,7 +111,15 @@ class WideConnection(WideRead):
 
 
 def clamped_relu2(x, clamp: float):
-    """relu(c * tanh(x / c))^2, tanh in fp32 and rounded to x's dtype first (vLLM's rounding point)."""
+    """relu(c * tanh(x / c))^2, tanh in fp32 and rounded to x's dtype first (vLLM's rounding point).
+    bf16 on CUDA: one fused Triton kernel each way (kernels.py, same rounding points)."""
+    from .kernels import clamped_relu2_fused, fused_available
+    if fused_available(x):
+        return clamped_relu2_fused(x, clamp)
+    return clamped_relu2_eager(x, clamp)
+
+
+def clamped_relu2_eager(x, clamp: float):
     c = (clamp * torch.tanh(x.float() / clamp)).to(x.dtype)
     return torch.relu(c).square()
 

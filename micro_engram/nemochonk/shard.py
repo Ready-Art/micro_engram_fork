@@ -206,6 +206,9 @@ class ShardedNemoChonk:
         # logit of ~20 by ~0.08, which moves the softmax by several percent
         self.embed = self._vocab(embed_local, torch.bfloat16)
         self.head = self._vocab(head_local, torch.float32)
+        # TF32 for the head's matmuls: its weight and inputs are bf16 values (exact in TF32); was ~5.4 s
+        # of a 64 s step in fp32 (profile 2026-12-19)
+        self.head.tf32 = True
 
     @classmethod
     @torch.no_grad()

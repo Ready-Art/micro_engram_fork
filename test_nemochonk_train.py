@@ -190,6 +190,16 @@ def test_shard():
                 check(name, a == 0, f"{a} left")
 
 
+def _bf16_ulps(a, b):
+    """(elements that differ, max distance in bf16 steps) between two bf16 tensors."""
+    ia = a.contiguous().view(torch.int16).int()
+    ib = b.contiguous().view(torch.int16).int()
+    ia = torch.where(ia < 0, -32768 - ia, ia)  # sign-magnitude -> ordered integers
+    ib = torch.where(ib < 0, -32768 - ib, ib)
+    d = (ia - ib).abs()
+    return int((d > 0).sum()), int(d.max()) if d.numel() else 0
+
+
 # --------------------------------------------------------------------------- experts (grouped compute, one process)
 def test_experts():
     from micro_engram.nemochonk.experts import dequant_mxfp4_fast, expert_mlp
@@ -238,6 +248,18 @@ def test_experts():
     from micro_engram.nemochonk.experts import _tile_groups
     caps = [cap for _, cap, *_ in _tile_groups(torch.bincount(hot, minlength=E).tolist(), 3, 4, "cpu")]
     check("experts: no group pads beyond tile_rows", max(caps) <= 4, f"caps {caps}")
+    # the fused kernel's backward formula (kernels.reference_backward) == autograd of the eager function
+    from micro_engram.nemochonk.kernels import reference_backward
+    xc = (torch.randn(4000, generator=g) * 30).bfloat16()   # well past the clamp both ways
+    xc[:5] = torch.tensor([0.0, -0.0, 1e-30, -1e-30, 16.0])
+    gc = torch.randn(4000, generator=g).bfloat16()
+    xa = xc.clone().requires_grad_(True)
+    (ga,) = torch.autograd.grad(clamped_relu2(xa, 16.0), xa, gc)
+    gk = reference_backward(xc, gc, 16.0)
+    diff, ulp = _bf16_ulps(ga, gk)
+    # 1 - tanh^2 cancels where tanh saturates (|x| >> clamp): fused multiply-add or not moves the last bit
+    check("kernels: the fused backward's formula == autograd of eager clamped_relu2 (bf16, CPU; <= 1 ulp, rare)",
+          ulp <= 1 and diff <= 4, f"{diff} of 4000 differ, max {ulp} bf16 ulp")
     _ = RoutedExperts
 
 
@@ -585,6 +607,20 @@ def worker_gpu(rank, world, port, root, release, q):
         worst = max(float((g[k] - g_ref[k]).norm() / g_ref[k].norm().clamp_min(1e-12)) for k in g_ref)
         out.append(("gpu: sharded LoRA grads == plain model (error / norm)", worst < 5e-2, f"worst {worst:.2e}"))
         out.append(("gpu: block inputs went through pinned CPU memory", pinned > 0, f"{pinned} bytes"))
+        from micro_engram.nemochonk.kernels import fused_available
+        from micro_engram.nemochonk.model import clamped_relu2, clamped_relu2_eager
+        xg = (torch.randn(1 << 20, device=dev) * 30).bfloat16()
+        gg = torch.randn(1 << 20, device=dev).bfloat16()
+        out.append(("gpu: fused clamped ReLU^2 kernel available (Triton)", fused_available(xg), ""))
+        yf, ye = clamped_relu2(xg, 16.0), clamped_relu2_eager(xg, 16.0)
+        n, u = _bf16_ulps(yf, ye)
+        out.append(("gpu: fused clamped ReLU^2 forward == eager, bit for bit", n == 0, f"{n} differ, max {u} ulp"))
+        xa, xb = xg.clone().requires_grad_(True), xg.clone().requires_grad_(True)
+        (da,) = torch.autograd.grad(clamped_relu2(xa, 16.0), xa, gg)
+        (db,) = torch.autograd.grad(clamped_relu2_eager(xb, 16.0), xb, gg)
+        n, u = _bf16_ulps(da, db)
+        out.append(("gpu: fused clamped ReLU^2 backward == eager (<= 1 bf16 ulp, < 0.1% of elements)",
+                    u <= 1 and n < (1 << 20) // 1000, f"{n} of {1 << 20} differ, max {u} ulp"))
         t = Trainer(load_config(train_cfg(root, release, os.path.join(root, "gpu"), gradient_accumulation_steps=1)))
         t.build()
         t.train()

@@ -167,6 +167,19 @@ all_to_all 51 s = 48%. bench_nccl.py on the server: NCCL all_to_all 0.4 GB/s per
 10 GB/s (P2P/CUMEM, 3090s). `expert_exchange`: 64 MB of rows there and back = nccl 116 ms, allgather 57 ms,
 **pairwise 10.7 ms** (world-1 rounds of shifted send/recv) -> pairwise is the default.
 
+### Phase 4d (2026-12-19): low-hanging compute
+
+Run 4 (pairwise exchange): **62-66 s/step, up to 1,428 trained tok/s** (first run: 150 s, 545 tok/s), peak
+22.0 GiB, expert load 1.07. Profile (64 s GPU): exchange 8.2 s, gathers 5 s, dense mm 10.2 s, casts 8.7 s,
+small elementwise ~12 s (mostly clamped ReLU^2 over the expert rows, 3x per micro-batch), expert bmm 5 s,
+fp32 head ~5.4 s, attention 5.4 s. Done:
+- output head matmuls in TF32 (`VocabShard.tf32`, NemoChonk only): forward exact (bf16-valued fp32
+  operands), backward's softmax gradient rounded to 10 bits (below dH's bf16 rounding).
+- `nemochonk/kernels.py`: fused clamped ReLU^2 (Triton, bf16 CUDA), one kernel each way, the eager rounding
+  points; saves only the input. CPU: the formula == autograd of eager (<= 1 bf16 ulp where tanh saturates);
+  compiled for sm_86 here; `test_nemochonk_train.py gpu` checks it against eager on the GPU.
+Not done: keeping expert pre-activations for the backward (+0.7 GB; only ~1.5 GB free at 22.0 GiB).
+
 ## Phases still to do
 
 2. Real weights on the 6x3090: load (per-rank, sharded), eval loss on held-out text + greedy generation,
