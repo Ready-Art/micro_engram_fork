@@ -485,7 +485,7 @@ class Trainer:
     def _log(self, logs):
         if self.rank != 0:
             return
-        line = json.dumps({k: (round(v, 6) if isinstance(v, float) else v) for k, v in logs.items()})
+        line = json.dumps({k: (float(f"{v:.6g}") if isinstance(v, float) else v) for k, v in logs.items()})  # 6 significant digits: small LRs stay readable
         (self.pbar.write if self.pbar is not None else print)(line)
         with open(os.path.join(self.cfg.output_dir, "train_log.jsonl"), "a") as f:
             f.write(line + "\n")
