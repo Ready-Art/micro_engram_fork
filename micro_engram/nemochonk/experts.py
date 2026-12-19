@@ -9,9 +9,11 @@ whole step). Here:
                       gathered). A block sends each (token, expert) row to the expert's owner
                       (all_to_all), the owner computes, the rows come back (all_to_all); the backward
                       does the same with the gradients. ~120 MB per MoE block instead of a 1.8 GB gather.
-  grouped compute     the owner sorts its rows by expert and runs `chunk` experts at a time as two
-                      padded bmm's (dequantized together, with a 256-entry byte -> two-values table):
-                      tens of kernels per layer instead of thousands.
+  grouped compute     the owner sorts its rows by expert, cuts them into tiles of at most TILE_ROWS
+                      rows (a hot expert gets tens of thousands of rows from 6 GPUs: padding whole
+                      experts to the busiest one OOMed, 2026-12-19) and runs `chunk` tiles at a time
+                      as two padded bmm's (dequantized together, with a 256-entry byte -> two-values
+                      table): tens of kernels per layer instead of thousands.
 
 The backward recomputes per chunk (dequant + first matmul) instead of keeping [rows, 4096]
 activations. Routing weights stay outside (the combine is plain autograd), so the gradient that
@@ -45,40 +47,54 @@ def dequant_mxfp4_fast(packed, scale, dtype=torch.bfloat16):
     return (vals * s).reshape(*lead, rows, cols)
 
 
-def _groups(eid_sorted, counts, chunk):
-    """(first expert, last expert + 1, row start, row end, cap, group index of each row, row index
-    within its expert) per chunk of experts that has rows."""
-    starts = [0]
-    for c in counts:
-        starts.append(starts[-1] + c)
-    starts_t = torch.tensor(starts, device=eid_sorted.device)
-    E = len(counts)
-    for g0 in range(0, E, chunk):
-        g1 = min(E, g0 + chunk)
-        a, b = starts[g0], starts[g1]
-        if a == b:
-            continue
-        cap = max(counts[g0:g1])
-        e = eid_sorted[a:b]
-        within = torch.arange(a, b, device=e.device) - starts_t[e]
-        yield g0, g1, a, b, cap, e - g0, within
+TILE_ROWS = 2048  # rows of one expert per bmm slot: a hot expert (tens of thousands of rows) is split
 
 
-def _chunk_forward(xs_rows, gi, within, cap, W1, W2, clamp):
+def _tiles(counts, tile_rows):
+    """(expert, first row, end row) pieces of at most tile_rows rows of the expert-sorted rows,
+    longest first (so a group of consecutive tiles pads little)."""
+    out, start = [], 0
+    for e, c in enumerate(counts):
+        for s in range(start, start + c, tile_rows):
+            out.append((e, s, min(s + tile_rows, start + c)))
+        start += c
+    out.sort(key=lambda t: t[1] - t[2])
+    return out
+
+
+def _tile_groups(counts, chunk, tile_rows, device):
+    """Per group of up to `chunk` tiles: (expert ids [G], cap, row index [n] into the sorted rows,
+    slot [n], position in slot [n]). Memory per group <= chunk x tile_rows rows, whatever the load."""
+    import numpy as np
+
+    tiles = _tiles(counts, tile_rows)
+    for g in range(0, len(tiles), chunk):
+        group = tiles[g:g + chunk]
+        cap = max(e - s for _, s, e in group)
+        rows = np.concatenate([np.arange(s, e) for _, s, e in group])
+        slot = np.concatenate([np.full(e - s, j) for j, (_, s, e) in enumerate(group)])
+        within = np.concatenate([np.arange(e - s) for _, s, e in group])
+        idx = torch.from_numpy(np.stack([rows, slot, within])).to(device, non_blocking=True)
+        experts = torch.tensor([t[0] for t in group], device=device)
+        yield experts, cap, idx[0], idx[1], idx[2]
+
+
+def _chunk_forward(rows_x, slot, within, cap, W1, W2, clamp):
     from .model import clamped_relu2
 
     G = W1.shape[0]
-    Xp = xs_rows.new_zeros(G, cap, xs_rows.shape[1])
-    Xp[gi, within] = xs_rows
+    Xp = rows_x.new_zeros(G, cap, rows_x.shape[1])
+    Xp[slot, within] = rows_x
     pre = torch.bmm(Xp, W1.transpose(1, 2))
     h = clamped_relu2(pre, clamp)
+    del pre
     return Xp, torch.bmm(h, W2.transpose(1, 2))
 
 
-def expert_mlp(x, eid, w, clamp, chunk=8, grad_y=None):
+def expert_mlp(x, eid, w, clamp, chunk=8, grad_y=None, tile_rows=TILE_ROWS):
     """Rows x [n, L] for local experts eid [n] (0 .. E_local-1), w = (w1_packed, w1_scale, w2_packed,
     w2_scale) of the local experts. Returns y [n, L]; with grad_y, returns dL/dx [n, L] instead
-    (recomputing each chunk under autograd: the same ops as the forward)."""
+    (recomputing each group under autograd: the same ops as the forward)."""
     w1p, w1s, w2p, w2s = w
     E = w1p.shape[0]
     n = x.shape[0]
@@ -86,27 +102,26 @@ def expert_mlp(x, eid, w, clamp, chunk=8, grad_y=None):
     if n == 0:
         return out
     order = torch.argsort(eid, stable=True)
-    es = eid[order]
     xs = x[order]
     gs = grad_y[order] if grad_y is not None else None
-    counts = torch.bincount(es, minlength=E).tolist()
+    counts = torch.bincount(eid, minlength=E).tolist()
     res = torch.empty_like(xs)
-    for g0, g1, a, b, cap, gi, within in _groups(es, counts, chunk):
-        W1 = dequant_mxfp4_fast(w1p[g0:g1], w1s[g0:g1], x.dtype)
-        W2 = dequant_mxfp4_fast(w2p[g0:g1], w2s[g0:g1], x.dtype)
+    for experts, cap, rows, slot, within in _tile_groups(counts, chunk, tile_rows, x.device):
+        W1 = dequant_mxfp4_fast(w1p[experts], w1s[experts], x.dtype)
+        W2 = dequant_mxfp4_fast(w2p[experts], w2s[experts], x.dtype)
         if grad_y is None:
             with torch.no_grad():
-                _, Y = _chunk_forward(xs[a:b], gi, within, cap, W1, W2, clamp)
-            res[a:b] = Y[gi, within]
+                _, Y = _chunk_forward(xs[rows], slot, within, cap, W1, W2, clamp)
+            res[rows] = Y[slot, within]
         else:
             with torch.enable_grad():
-                rows = xs[a:b].detach().requires_grad_(True)
-                _, Y = _chunk_forward(rows, gi, within, cap, W1, W2, clamp)
+                rx = xs[rows].detach().requires_grad_(True)
+                _, Y = _chunk_forward(rx, slot, within, cap, W1, W2, clamp)
                 gY = torch.zeros_like(Y)
-                gY[gi, within] = gs[a:b]
-                (g_rows,) = torch.autograd.grad(Y, rows, gY)
-            res[a:b] = g_rows
-        del W1, W2
+                gY[slot, within] = gs[rows]
+                (g_rows,) = torch.autograd.grad(Y, rx, gY)
+            res[rows] = g_rows
+        del W1, W2, Y
     out[order] = res
     return out
 

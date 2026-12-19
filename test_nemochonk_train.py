@@ -197,6 +197,23 @@ def test_experts():
     gx = expert_mlp(x, eid, (w1p, w1s, w2p, w2s), 16.0, 3, grad_y=gy)
     check("experts: grouped backward (recomputed per chunk) == autograd of the reference", max_rel(gx, gref) < 2e-2,
           f"max rel {max_rel(gx, gref):.1e}")
+    # a hot expert (most rows on one expert) split into tiles of 4 rows: same result, bounded memory
+    hot = torch.where(torch.rand(50, generator=g) < 0.7, torch.zeros(50, dtype=torch.long), eid)
+    ref_h = torch.stack([mxfp4_linear(clamped_relu2(mxfp4_linear(x[i:i + 1], w1p[e], w1s[e]), 16.0), w2p[e], w2s[e])[0]
+                         for i, e in enumerate(hot.tolist())])
+    y_h = expert_mlp(x, hot, (w1p, w1s, w2p, w2s), 16.0, 3, tile_rows=4)
+    check(f"experts: hot expert ({int((hot == 0).sum())} of 50 rows) split into 4-row tiles == reference",
+          max_rel(y_h, ref_h) < 1e-2, f"max rel {max_rel(y_h, ref_h):.1e}")
+    xh = x.clone().requires_grad_(True)
+    yh = torch.stack([mxfp4_linear(clamped_relu2(mxfp4_linear(xh[i:i + 1], w1p[e], w1s[e]), 16.0), w2p[e], w2s[e])[0]
+                      for i, e in enumerate(hot.tolist())])
+    (gref_h,) = torch.autograd.grad(yh, xh, gy)
+    g_h = expert_mlp(x, hot, (w1p, w1s, w2p, w2s), 16.0, 3, grad_y=gy, tile_rows=4)
+    check("experts: hot expert backward in 4-row tiles == reference", max_rel(g_h, gref_h) < 2e-2,
+          f"max rel {max_rel(g_h, gref_h):.1e}")
+    from micro_engram.nemochonk.experts import _tile_groups
+    caps = [cap for _, cap, *_ in _tile_groups(torch.bincount(hot, minlength=E).tolist(), 3, 4, "cpu")]
+    check("experts: no group pads beyond tile_rows", max(caps) <= 4, f"caps {caps}")
     _ = RoutedExperts
 
 
