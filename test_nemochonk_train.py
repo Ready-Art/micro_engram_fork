@@ -267,6 +267,20 @@ def test_data():
                          {"role": "assistant", "content": "d"}]}]
     out_b, st = tokenize_rows(tok, bad, DatasetConfig(path="-", type="chat_template"), 4096)
     check("data: a conversation mistral-common refuses is skipped and counted", not out_b and st["bad"] == 1, str(st))
+    ds = DatasetConfig(path="-", type="chat_template")
+    want = "[THINK]She is hungry.[/THINK]Cows!</s>"
+    for label, reply in (("reasoning_content", {"content": "Cows!", "reasoning_content": "She is hungry."}),
+                         ("reasoning", {"content": "Cows!", "reasoning": "She is hungry."}),
+                         ("inline <think>", {"content": "<think>\nShe is hungry.\n</think>\n\nCows!"})):
+        row = {"messages": [{"role": "user", "content": "Food?"}, {"role": "assistant", **reply}]}
+        (ids_t, mask_t), = tokenize_rows(tok, [row], ds, 4096)[0]
+        got = tok.raw.decode([int(i) for i, m in zip(ids_t, mask_t) if m], special_token_policy="keep")
+        check(f"data: CoT from {label} -> trained [THINK]...[/THINK] + reply", got == want, repr(got))
+    sg = {"conversations": [{"from": "human", "value": "Food?"},
+                            {"from": "gpt", "value": "Cows!", "reasoning_content": "She is hungry."}]}
+    (ids_s, mask_s), = tokenize_rows(tok, [sg], ds, 4096)[0]
+    got = tok.raw.decode([int(i) for i, m in zip(ids_s, mask_s) if m], special_token_policy="keep")
+    check("data: CoT kept in ShareGPT rows (from/value)", got == want, repr(got))
     text = "word " * 300
     out_c, _ = tokenize_rows(tok, [{"text": text}], DatasetConfig(path="-", type="completion"), 64)
     lens = [len(i) for i, _ in out_c]

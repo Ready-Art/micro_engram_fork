@@ -18,7 +18,7 @@ datasets:
     roles_to_train: [assistant]
 sequence_len: 4096                      # first profile run; then 8192 if memory allows
 dataset_prepared_path: /mnt/oiseauxai1data1/prepared/nemochonk
-reasoning_effort: null                  # [MODEL_SETTINGS] in every chat: null = tekken default "high"; low/high/max
+reasoning_effort: low                   # [MODEL_SETTINGS] in every chat (owner 2026-12-19: low, the replies carry short CoT); serve with the same
 
 output_dir: /mnt/oiseauxai1data1/runs/nemochonk-lora-test
 micro_batch_size: 1

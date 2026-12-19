@@ -107,8 +107,9 @@ coherent. Go.
 | file | what |
 |---|---|
 | nemochonk/shard.py | frozen base **byte-sharded** (not FSDP2: nothing to reduce-scatter, and blocks mix bf16/fp32/uint8): each block's frozen tensors are one flat 64-byte-aligned buffer, 1/world per rank; all_gather per block with the next block prefetched (forward and backward); `functional_call` with the gathered views. Per-block reentrant recompute (`_Block`): forward without autograd keeps only the block input (pinned CPU with `activation_offloading`), backward re-gathers, recomputes and back-props (LoRA dropout RNG replayed). Embedding / head row-sharded (`VocabShard.from_local`), **head in fp32** (bf16 logits would round a logit of 20 by 0.08). Loading reads only the tensors this rank holds bytes of. |
-| nemochonk/data.py | tekken via mistral-common (finetuning mode): each message encoded by the calls `encode_instruct` makes (checked equal to it), assistant turns + `</s>` trained; trailing untrained turns dropped; refused conversations counted and skipped. Packing / collation from micro_engram.train. |
+| nemochonk/data.py | tekken via mistral-common (finetuning mode): each message encoded by the calls `encode_instruct` makes (checked equal to it), assistant turns + `</s>` trained; CoT (`reasoning_content` / `reasoning` / leading `<think>`) becomes mistral's thinking chunk `[THINK]...[/THINK]` (kept in every turn, trained); or `axolotl_prepared_dataset` (an `axolotl preprocess` output, used as is); trailing untrained turns dropped; refused conversations counted and skipped. Packing / collation from micro_engram.train. |
 | nemochonk/train.py | config (pydantic, unknown keys are errors), data-parallel loop: loss sum / global trained tokens, LoRA grads all-reduced, AdamW (fused), cosine/linear/constant schedules, checkpoints (adapter + optimizer + scheduler, `trainer_state.json` last), auto-resume, `profile_step`, wandb. |
+| inspect_nemochonk_data.py | the exact samples a config trains on (same code, same cache), special tokens visible, trained tokens green (terminal) or highlighted (`--html`), plus a summary (trained %, lengths, samples with [THINK]). |
 | merge_nemochonk_lora.py | base + adapter -> Mistral folder (bf16 trunk, original MXFP4 bytes) for llama.cpp's converter; ~57 GB CPU RAM. |
 | configs/nemochonk_lora.yaml | example run. |
 
@@ -140,9 +141,7 @@ rank 0 had just written skipped the barrier rank 0 was waiting in. Only rank 0 c
 
 ## Open questions for the owner
 
-- `reasoning_effort`: tekken v15 puts `[MODEL_SETTINGS]{"reasoning_effort": "high"}` before the first user
-  turn of every chat by default (allowed: low / high / max; no "none"). For RP replies without thinking,
-  training under "high" teaches the model to skip thinking at high effort. Pick one and serve with the same.
+- ~~`reasoning_effort`~~ decided 2026-12-19: **low** (the replies carry short CoT). Serve with the same.
 
 - Chat format: use mistral-common's tekken template (the `chat_template.jinja` next to the files is a
   Llama 3 template, probably unrelated).

@@ -10,6 +10,9 @@ chat_template   mistral-common's own chat encoding (InstructTokenizerV15: [SYSTE
                 is checked against `encode_instruct`. Trained: the tokens of the messages whose
                 role is in roles_to_train (default assistant), i.e. the reply and its </s>.
                 Conversations longer than sequence_len are dropped (Axolotl's default).
+                Assistant reasoning (`reasoning_content` / `reasoning`, or a leading <think>...</think>
+                in the content) becomes mistral's thinking chunk: [THINK]reasoning[/THINK]reply</s>,
+                kept in every turn, trained with the reply.
 
 The `chat_template.jinja` next to the release files is a Llama 3 template and is not used.
 Packing, epochs and collation are micro_engram.train.data's (documents never see each other:
@@ -25,7 +28,7 @@ import numpy as np
 from ..train.data import Samples, messages_of, read_jsonl
 
 LOG = logging.getLogger("micro_engram.nemochonk")
-DATA_VERSION = 1
+DATA_VERSION = 2  # 2: reasoning -> [THINK] chunks
 
 
 class Tekken:
@@ -54,7 +57,7 @@ class Tekken:
         from mistral_common.protocol.instruct.request import ChatCompletionRequest
 
         kw = {} if self.reasoning_effort is None else {"reasoning_effort": self.reasoning_effort}
-        req = ChatCompletionRequest(messages=[{"role": m["role"], "content": m["content"]} for m in msgs], **kw)
+        req = ChatCompletionRequest(messages=msgs, **kw)
         valid = self.mt._chat_completion_request_validator.validate_request(req)
         return self.mt._instruct_request_normalizer.from_chat_completion_request(valid)
 
@@ -92,6 +95,49 @@ class Tekken:
         return tokens, spans
 
 
+def split_thinking(msg):
+    """(reasoning, reply) of an assistant message: `reasoning_content` / `reasoning`, else a leading
+    <think>...</think> in the content (SillyTavern "Always keep CoT"), as the Llama/Gemma templates read it."""
+    content = msg.get("content") or ""
+    reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
+    if isinstance(content, str):
+        stripped = content.lstrip()
+        if stripped.startswith("<think>") and "</think>" in stripped:
+            inline, rest = stripped[len("<think>"):].split("</think>", 1)
+            reasoning = reasoning or inline
+            content = rest
+    return reasoning.strip(), content.strip() if isinstance(content, str) else content
+
+
+def to_mistral(msgs, raw):
+    """Messages for mistral-common: an assistant turn with reasoning becomes
+    [thinking chunk, text chunk], encoded [THINK]reasoning[/THINK]reply</s> (in every turn)."""
+    out = []
+    for m, r in zip(msgs, raw):
+        if m["role"] != "assistant":
+            out.append({"role": m["role"], "content": m["content"]})
+            continue
+        reasoning, reply = split_thinking({**r, "content": m["content"]})
+        if reasoning:
+            chunks = [{"type": "thinking", "thinking": reasoning}]
+            if reply:
+                chunks.append({"type": "text", "text": reply})
+            out.append({"role": "assistant", "content": chunks})
+        else:
+            out.append({"role": "assistant", "content": reply})
+    return out
+
+
+def _raw_messages(obj, ds):
+    field = ds.field_messages or "messages"
+    msgs = obj.get(field)
+    if msgs is None:
+        for alt in ("messages", "conversations", "conversation"):
+            if isinstance(obj.get(alt), list):
+                return obj[alt]
+    return msgs
+
+
 def tokenize_rows(tok, rows, ds, seq_len):
     out, stats = [], {"empty": 0, "untrained": 0, "too_long": 0, "bad": 0}
     roles = set(ds.roles_to_train or ["assistant"])
@@ -111,6 +157,7 @@ def tokenize_rows(tok, rows, ds, seq_len):
         if msgs is None:
             stats["bad"] += 1
             continue
+        msgs = to_mistral(msgs, _raw_messages(obj, ds))
         while msgs and msgs[-1]["role"] not in roles:  # trailing untrained turns teach nothing, and
             msgs = msgs[:-1]                            # finetuning validation wants a reply last
         if not msgs:
@@ -166,7 +213,20 @@ def tokenize_all(cfg, tok):
 
 
 def prepare(cfg, tok, rank=0, barrier=None):
-    """Samples for this run: from the cache (dataset_prepared_path), else tokenized on rank 0."""
+    """Samples for this run: an Axolotl prepared dataset (axolotl_prepared_dataset, used as is), else
+    from the cache (dataset_prepared_path), else tokenized on rank 0."""
+    if cfg.axolotl_prepared_dataset:
+        from ..train.data import read_axolotl_prepared
+
+        s = read_axolotl_prepared(cfg.axolotl_prepared_dataset)
+        bad = int((s.tokens >= tok.raw.n_words).sum()) if hasattr(tok.raw, "n_words") else 0
+        if bad:
+            raise ValueError(f"{cfg.axolotl_prepared_dataset}: {bad} token ids beyond tekken's vocabulary: "
+                             "prepared with another tokenizer")
+        if len(s) and int(s.tokens[s.offsets[0]]) != tok.bos_id:
+            LOG.warning(f"[nemochonk] {cfg.axolotl_prepared_dataset}: the first sample does not start with <s> "
+                        f"(id {tok.bos_id}): was it prepared with tekken.json?")
+        return s
     folder = None
     if cfg.dataset_prepared_path:
         folder = os.path.join(cfg.dataset_prepared_path, "nemochonk-" + data_hash(cfg, tok))

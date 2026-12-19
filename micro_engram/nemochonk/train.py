@@ -49,6 +49,7 @@ class NemoChonkTrainConfig(BaseModel):
     datasets: List[DatasetConfig]
     sequence_len: int = 4096
     dataset_prepared_path: Optional[str] = None
+    axolotl_prepared_dataset: Optional[str] = None    # train on an `axolotl preprocess` output as-is (its tokens + labels)
     reasoning_effort: Optional[Literal["low", "high", "max"]] = None  # chat [MODEL_SETTINGS]; None: tekken's default (high)
     shuffle_each_epoch: bool = True
     # --- training
