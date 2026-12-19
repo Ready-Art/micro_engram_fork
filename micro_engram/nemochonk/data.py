@@ -117,7 +117,7 @@ def to_mistral(msgs, raw):
         if m["role"] != "assistant":
             out.append({"role": m["role"], "content": m["content"]})
             continue
-        reasoning, reply = split_thinking({**r, "content": m["content"]})
+        reasoning, reply = split_thinking({**(r if isinstance(r, dict) else {}), **m})
         if reasoning:
             chunks = [{"type": "thinking", "thinking": reasoning}]
             if reply:
@@ -192,23 +192,52 @@ def _file_sig(path):
 def data_hash(cfg, tok):
     h = {"v": DATA_VERSION, "datasets": [{**d.model_dump(), "_file": _file_sig(d.path)} for d in cfg.datasets],
          "tekken": _file_sig(tok.path), "seq": cfg.sequence_len, "reasoning_effort": cfg.reasoning_effort}
+    # dataset_num_proc is not in the hash: the samples come out the same with any number of processes
     return hashlib.sha256(json.dumps(h, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+_WORKER = {}
+
+
+def _worker_init(tekken, effort):
+    _WORKER["tok"] = Tekken(tekken, effort)
+
+
+def _worker(args):
+    rows, ds_dict, seq_len = args
+    from ..train.config import DatasetConfig
+
+    return tokenize_rows(_WORKER["tok"], rows, DatasetConfig(**ds_dict), seq_len)
 
 
 def tokenize_all(cfg, tok):
     items, total = [], {}
+    nproc = max(1, int(getattr(cfg, "dataset_num_proc", None) or 1))
     for ds in cfg.datasets:
         rows = list(read_jsonl(ds.path))
-        got, stats = tokenize_rows(tok, rows, ds, cfg.sequence_len)
+        if nproc > 1 and len(rows) > 64:
+            from multiprocessing import get_context
+
+            chunk = -(-len(rows) // (nproc * 4))
+            jobs = [(rows[i:i + chunk], ds.model_dump(), cfg.sequence_len) for i in range(0, len(rows), chunk)]
+            with get_context("spawn").Pool(nproc, initializer=_worker_init,
+                                           initargs=(tok.path, tok.reasoning_effort)) as pool:
+                results = pool.map(_worker, jobs)  # in order: same samples as one process
+        else:
+            results = [tokenize_rows(tok, rows, ds, cfg.sequence_len)]
+        got = [x for r, _ in results for x in r]
+        for _, stats in results:
+            for k, v in stats.items():
+                total[k] = total.get(k, 0) + v
         items.extend(got)
-        for k, v in stats.items():
-            total[k] = total.get(k, 0) + v
         LOG.warning(f"[nemochonk] {ds.path}: {len(rows):,} rows -> {len(got):,} samples ({ds.type})")
     dropped = {k: v for k, v in total.items() if v}
     if dropped:
         LOG.warning(f"[nemochonk] dropped rows: {dropped}")
     if not items:
-        raise ValueError("no training samples")
+        raise ValueError(f"no training samples (dropped: {total}); 'bad' = a row whose messages could not be "
+                         "read (check message_property_mappings / roles against the file) or that "
+                         "mistral-common refused")
     return Samples.from_list(items)
 
 

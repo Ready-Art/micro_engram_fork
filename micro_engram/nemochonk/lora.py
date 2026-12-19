@@ -44,10 +44,11 @@ def lora_targets(model, groups) -> dict[str, Linear]:
     return out
 
 
-def add_lora(model, groups=GROUPS, r: int = 16, alpha: float = 32, dropout: float = 0.0) -> dict[str, Linear]:
+def add_lora(model, groups=GROUPS, r: int = 16, alpha: float = 32, dropout: float = 0.0,
+             rslora: bool = False) -> dict[str, Linear]:
     targets = lora_targets(model, groups)
     for lin in targets.values():
-        lin.add_lora(r, alpha, dropout)
+        lin.add_lora(r, alpha, dropout, rslora)
     return targets
 
 

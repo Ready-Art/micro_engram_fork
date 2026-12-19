@@ -478,8 +478,65 @@ def test_gpu():
         check("gpu: ran", False, err)
 
 
+# --------------------------------------------------------------------------- config (the owner's Axolotl-style YAML)
+def test_config():
+    import logging
+
+    import yaml
+    from micro_engram.nemochonk.data import Tekken, tokenize_all
+    from micro_engram.nemochonk.model import Linear
+    from micro_engram.nemochonk.train import epoch_decay_lambda, load_config
+
+    raw = yaml.safe_load(open(os.path.join(HERE, "configs", "nemochonk_animus_axolotl_style.yaml")))
+    with tempfile.TemporaryDirectory() as d:
+        data = os.path.join(d, "combined.jsonl")
+        with open(data, "w") as f:  # role + value, reasoning_content, ShareGPT role names, as the mappings say
+            for k in range(80):
+                f.write(json.dumps({"conversations": [
+                    {"role": "system", "value": "You are Clay."},
+                    {"role": "human", "value": f"Hungry {k}?"},
+                    {"role": "gpt", "value": "Always!", "reasoning_content": "He is a mudwing."}]}) + "\n")
+        raw["datasets"][0]["path"] = data
+        raw.update(output_dir=os.path.join(d, "out"), dataset_prepared_path=None, dataset_num_proc=2,
+                   base_model=os.path.dirname(TEKKEN))
+        records = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        logging.getLogger("micro_engram.nemochonk").addHandler(handler)
+        cfg = load_config(raw)
+        logging.getLogger("micro_engram.nemochonk").removeHandler(handler)
+        warned = " ".join(r.getMessage() for r in records)
+        check("config: the owner's Axolotl-style YAML loads; Axolotl-only keys in one warning",
+              "fsdp_config" in warned and "load_in_4bit" in warned and cfg.lora_r == 128 and cfg.peft_use_rslora,
+              warned[:160])
+        for key, val in (("lora_target_modules", "x"), ("qlora_port_train_embeddings", True), ("optimizer", "sgd"),
+                         ("train_on_inputs", True), ("no_such_key", 1)):
+            try:
+                load_config({**raw, key: val})
+                check(f"config: {key}: {val!r} is refused", False, "accepted")
+            except Exception as e:  # noqa: BLE001
+                check(f"config: {key}: {val!r} is refused", True, str(e)[:90])
+        lin = Linear(16, 16)
+        lin.add_lora(128, 128, rslora=True)
+        check("config: peft_use_rslora scales alpha / sqrt(r)", abs(lin.lora_scale - 128 / 128 ** 0.5) < 1e-9,
+              f"{lin.lora_scale:.3f}")
+        f = epoch_decay_lambda(2, 10, 0.5)
+        check("config: qlora_port_lr_epoch_decay: warmup, then x0.5 per epoch",
+              [round(f(s), 3) for s in (0, 1, 2, 9, 10, 25)] == [0.333, 0.667, 1.0, 1.0, 0.5, 0.25])
+        if os.path.isfile(TEKKEN):
+            tok = Tekken(TEKKEN, cfg.reasoning_effort)
+            s2 = tokenize_all(cfg, tok)
+            s1 = tokenize_all(cfg.model_copy(update={"dataset_num_proc": 1}), tok)
+            check("config: dataset_num_proc 2 == 1 process (same samples)", len(s1) == 80 and
+                  (s1.tokens == s2.tokens).all() and (s1.trained == s2.trained).all(), f"{len(s1)} samples")
+            ids, mask = s1.get(0)
+            got = tok.raw.decode([int(i) for i, m in zip(ids, mask) if m], special_token_policy="keep")
+            check("config: the mappings reach the trained text (value, reasoning_content, gpt -> assistant)",
+                  got == "[THINK]He is a mudwing.[/THINK]Always!</s>", repr(got))
+
+
 def main():
-    which = sys.argv[1:] or ["shard", "load", "data", "train"]
+    which = sys.argv[1:] or ["shard", "load", "data", "config", "train"]
     for w in which:
         globals()[f"test_{w}"]()
     bad = 0

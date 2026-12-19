@@ -45,12 +45,13 @@ class Linear(nn.Module):
         self.lora_scale = 0.0
         self.lora_dropout = 0.0
 
-    def add_lora(self, r: int, alpha: float, dropout: float = 0.0):
+    def add_lora(self, r: int, alpha: float, dropout: float = 0.0, rslora: bool = False):
         dev = self.weight.device
         self.lora_A = nn.Parameter(torch.empty(r, self.in_features, dtype=torch.float32, device=dev))
         self.lora_B = nn.Parameter(torch.zeros(self.out_features, r, dtype=torch.float32, device=dev))
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
-        self.lora_scale, self.lora_dropout = alpha / r, dropout
+        # rsLoRA (PEFT use_rslora): alpha / sqrt(r), so the update's size does not shrink with r
+        self.lora_scale, self.lora_dropout = (alpha / math.sqrt(r) if rslora else alpha / r), dropout
 
     def forward(self, x):
         y = F.linear(x, self.weight)

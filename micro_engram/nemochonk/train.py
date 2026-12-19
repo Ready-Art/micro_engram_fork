@@ -45,10 +45,12 @@ class NemoChonkTrainConfig(BaseModel):
     lora_r: int = 16
     lora_alpha: float = 32
     lora_dropout: float = 0.0
+    peft_use_rslora: bool = False                     # scale alpha / sqrt(r) instead of alpha / r (PEFT's use_rslora)
     # --- data
     datasets: List[DatasetConfig]
     sequence_len: int = 4096
     dataset_prepared_path: Optional[str] = None
+    dataset_num_proc: Optional[int] = None            # tokenizing processes (rank 0 only, once: then cached)
     axolotl_prepared_dataset: Optional[str] = None    # train on an `axolotl preprocess` output as-is (its tokens + labels)
     reasoning_effort: Optional[Literal["low", "high", "max"]] = None  # chat [MODEL_SETTINGS]; None: tekken's default (high)
     shuffle_each_epoch: bool = True
@@ -60,6 +62,7 @@ class NemoChonkTrainConfig(BaseModel):
     max_steps: Optional[int] = None
     learning_rate: float = 1e-4
     lr_scheduler: Literal["constant", "constant_with_warmup", "cosine", "linear"] = "cosine"
+    qlora_port_lr_epoch_decay: Optional[float] = None  # set: warmup, then LR x factor ** epoch (replaces lr_scheduler)
     cosine_min_lr_ratio: float = 0.0
     warmup_ratio: Optional[float] = None
     warmup_steps: Optional[int] = None
@@ -98,11 +101,58 @@ class NemoChonkTrainConfig(BaseModel):
         return default if v is None else v
 
 
+# Keys of the owner's Axolotl configs that mean nothing here (no Axolotl, no FSDP, no NF4): accepted,
+# listed in one warning. The frozen base is byte-sharded by this trainer (shard.py), the experts stay
+# MXFP4 and the trunk bf16 (no 4-bit requantization), packing / padding / checkpointing always on.
+AXOLOTL_IGNORED = {
+    "trust_remote_code", "strict", "plugins", "bf16", "fp16", "tf32", "torch_compile", "save_safetensors",
+    "eval_strategy", "attn_implementation", "flash_attention", "sdp_attention", "load_in_4bit", "load_in_8bit",
+    "bnb_config_kwargs", "adapter", "qlora_sharded_model_loading", "fsdp", "fsdp_version", "fsdp_config",
+    "lora_mlp_kernel", "lora_qkv_kernel", "lora_o_kernel", "qlora_port_average_tokens_across_devices",
+    "qlora_port_vocab_parallel_head", "tokenizer_type", "tokenizer_config", "special_tokens", "eval_sample_packing",
+    "chat_template", "chat_template_jinja", "chat_template_kwargs", "eot_tokens",
+}
+# Axolotl keys whose only value that makes sense here is the one this trainer always uses
+AXOLOTL_FIXED = {"sample_packing": True, "pad_to_sequence_len": True, "train_on_inputs": False,
+                 "gradient_checkpointing": True}
+# Axolotl keys that would change WHAT trains: refused rather than ignored
+AXOLOTL_REFUSED = {
+    "lora_target_modules": "use lora_groups (attn, gdp, gdp_gates, shared_experts, dense_mlp, latent)",
+    "lora_target_linear": "use lora_groups",
+    "unfrozen_parameters": "the base is frozen (only LoRA trains)",
+    "qlora_port_train_embeddings": "the embedding is frozen here",
+    "qlora_port_train_lm_head": "the output head is frozen here",
+    "embedding_lr": "the embedding is frozen here",
+}
+
+
 def load_config(path_or_dict):
+    """Config from a YAML path or a dict. Takes the owner's Axolotl-style configs: Axolotl-only keys
+    are listed in one warning, keys that would change what trains are errors, anything else unknown
+    is an error too."""
     if isinstance(path_or_dict, dict):
-        return NemoChonkTrainConfig(**path_or_dict)
-    with open(path_or_dict, encoding="utf-8") as f:
-        return NemoChonkTrainConfig(**(yaml.safe_load(f) or {}))
+        raw = dict(path_or_dict)
+    else:
+        with open(path_or_dict, encoding="utf-8") as f:
+            raw = yaml.safe_load(f) or {}
+    refused = {k: AXOLOTL_REFUSED[k] for k in raw if k in AXOLOTL_REFUSED and raw[k] not in (None, False)}
+    if refused:
+        raise ValueError("not supported by micro_engram.nemochonk.train: " +
+                         "; ".join(f"{k} ({why})" for k, why in refused.items()))
+    for k, want in AXOLOTL_FIXED.items():
+        if k in raw and raw.pop(k) != want:
+            raise ValueError(f"{k}: only {want} is supported here")
+    if raw.get("optimizer") is not None:
+        if not str(raw["optimizer"]).startswith("adamw"):
+            raise ValueError(f"optimizer {raw['optimizer']}: only AdamW (torch, fused on GPU) is supported")
+        raw.pop("optimizer")
+    ignored = sorted(k for k in raw if k in AXOLOTL_IGNORED)
+    for k in ignored:
+        raw.pop(k)
+    if ignored and os.environ.get("RANK", "0") == "0":
+        LOG.warning(f"[nemochonk] ignoring Axolotl-only keys (no Axolotl / FSDP / 4-bit here: the trainer "
+                    f"shards the frozen base itself): {', '.join(ignored)}")
+    return NemoChonkTrainConfig(**raw)
 
 
 def _log0(msg):
@@ -140,6 +190,15 @@ def lr_lambda(name, warmup, total, min_ratio):
     return f
 
 
+def epoch_decay_lambda(warmup, per_epoch, factor):
+    """Linear warmup, then factor ** epoch (the Axolotl port's qlora_port_lr_epoch_decay)."""
+    def f(step):
+        if warmup and step < warmup:
+            return (step + 1) / (warmup + 1)
+        return factor ** (step // per_epoch)
+    return f
+
+
 def build_model(cfg, rank, world, device, offload=None):
     """The sharded model with fresh LoRA adapters (same values on every rank)."""
     from .config import NemoChonkConfig
@@ -150,7 +209,8 @@ def build_model(cfg, rank, world, device, offload=None):
     mcfg = NemoChonkConfig.from_dir(cfg.base_model)
     with torch.device("meta"):
         module = NemoChonk(mcfg)
-        add_lora(module, cfg.lora_groups, r=cfg.lora_r, alpha=cfg.lora_alpha, dropout=cfg.lora_dropout)
+        add_lora(module, cfg.lora_groups, r=cfg.lora_r, alpha=cfg.lora_alpha, dropout=cfg.lora_dropout,
+                 rslora=cfg.peft_use_rslora)
     materialize_lora(module, cfg.seed)
     return ShardedNemoChonk.from_checkpoint(module, cfg.base_model, rank, world, device,
                                             chunk_tokens=cfg.loss_chunk_tokens, offload=offload,
@@ -160,7 +220,7 @@ def build_model(cfg, rank, world, device, offload=None):
 def adapter_config(cfg):
     return {"format": "micro_engram.nemochonk.lora", "base_model": os.path.abspath(cfg.base_model),
             "lora_groups": list(cfg.lora_groups), "r": cfg.lora_r, "alpha": cfg.lora_alpha,
-            "dropout": cfg.lora_dropout}
+            "rslora": cfg.peft_use_rslora, "dropout": cfg.lora_dropout}
 
 
 def save_adapter(model, cfg, folder):
@@ -220,8 +280,14 @@ class Trainer:
         self.total_steps = self._count_steps()
         warm = cfg.warmup_steps if cfg.warmup_steps is not None else (
             math.ceil(cfg.warmup_ratio * self.total_steps) if cfg.warmup_ratio else 0)
-        self.sched = torch.optim.lr_scheduler.LambdaLR(
-            self.opt, lr_lambda(cfg.lr_scheduler, warm, self.total_steps, cfg.cosine_min_lr_ratio))
+        if cfg.qlora_port_lr_epoch_decay is not None:
+            per_epoch = max(1, self.plan.steps_per_epoch(0))
+            f = epoch_decay_lambda(warm, per_epoch, cfg.qlora_port_lr_epoch_decay)
+            _log0(f"[nemochonk] LR: warmup {warm} steps, then x{cfg.qlora_port_lr_epoch_decay} per epoch "
+                  f"({per_epoch} steps each); lr_scheduler ignored")
+        else:
+            f = lr_lambda(cfg.lr_scheduler, warm, self.total_steps, cfg.cosine_min_lr_ratio)
+        self.sched = torch.optim.lr_scheduler.LambdaLR(self.opt, f)
         n_lora = sum(p.numel() for p in self.params)
         _log0(f"[nemochonk] loaded in {time.time() - t0:.0f} s; base on this GPU: "
               f"{self.model.shard_bytes() / 2**30:.2f} GiB (1/{self.world} of the blocks + its vocab rows); "

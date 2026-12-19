@@ -30,7 +30,7 @@ def merge(base, adapter, out):
         params = json.load(f)
     model = NemoChonk(NemoChonkConfig.from_params(params))
     load_checkpoint(model, base)
-    add_lora(model, ac["lora_groups"], r=ac["r"], alpha=ac["alpha"])
+    add_lora(model, ac["lora_groups"], r=ac["r"], alpha=ac["alpha"], rslora=ac.get("rslora", False))
     load_adapter_into([(n, p) for n, p in model.named_parameters() if n.endswith(("lora_A", "lora_B"))], adapter)
     with torch.no_grad():
         save_checkpoint(model, out, params)
