@@ -156,7 +156,7 @@ class ShardedNemoChonk:
 
     def __init__(self, module, rank, world, device, chunk_tokens=2048, offload=None, prefetch=True,
                  expert_parallel=True, expert_chunk=8, expert_combine="fp32", offload_keep=0,
-                 expert_exchange="allgather"):
+                 expert_exchange="pairwise"):
         from .experts import EPContext
 
         self.module, self.cfg = module, module.cfg

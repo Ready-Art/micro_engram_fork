@@ -135,7 +135,7 @@ def expert_mlp(x, eid, w, clamp, chunk=8, grad_y=None, tile_rows=TILE_ROWS):
 class EPContext:
     """This rank's experts of one MoE layer and how to reach the others."""
 
-    def __init__(self, rank, world, n_experts, clamp, chunk=8, combine="fp32", exchange="allgather"):
+    def __init__(self, rank, world, n_experts, clamp, chunk=8, combine="fp32", exchange="pairwise"):
         self.rank, self.world, self.clamp, self.chunk = rank, world, clamp, chunk
         if exchange not in EXCHANGES:
             raise ValueError(f"expert_exchange must be one of {EXCHANGES}, not {exchange!r}")

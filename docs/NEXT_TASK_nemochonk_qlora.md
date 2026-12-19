@@ -160,6 +160,13 @@ exchange (rows were one per (token, expert) = 10 per token; NCCL time includes w
 - `activation_offload_keep: N`: the last N block inputs stay on the GPU (~150 MB each at 8192).
 - log: `ep_rows_max_over_mean` (expert rows per GPU, max / mean: 1.0 = balanced).
 
+### Phase 4c (2026-12-19): the exchange itself
+
+Run 3 (no offload, fp32 combine): 113 s/step, 727 tok/s, peak 21.6 GiB, expert load max/mean 1.07. Profile:
+all_to_all 51 s = 48%. bench_nccl.py on the server: NCCL all_to_all 0.4 GB/s per GPU vs ring all_gather
+10 GB/s (P2P/CUMEM, 3090s). `expert_exchange`: 64 MB of rows there and back = nccl 116 ms, allgather 57 ms,
+**pairwise 10.7 ms** (world-1 rounds of shifted send/recv) -> pairwise is the default.
+
 ## Phases still to do
 
 2. Real weights on the 6x3090: load (per-rank, sharded), eval loss on held-out text + greedy generation,

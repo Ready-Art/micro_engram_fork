@@ -78,9 +78,9 @@ class NemoChonkTrainConfig(BaseModel):
     expert_chunk: int = 8                             # expert tiles computed together (padded bmm) per kernel group
     expert_combine: Literal["fp32", "bf16"] = "fp32"  # dtype of each GPU's partial expert sums sent back (bf16: half the bytes)
     activation_offload_keep: int = 0                  # with offloading: the last N blocks' inputs stay on the GPU
-    # how the expert rows travel: NCCL's all_to_all runs at 0.4 GB/s on the 6x3090 (vs 10 for its ring
-    # all_gather, bench_nccl.py): allgather (default, ~6x the bytes at ring speed) | pairwise | nccl
-    expert_exchange: Literal["allgather", "pairwise", "nccl"] = "allgather"
+    # how the expert rows travel. bench_nccl.py on the 6x3090 (64 MB of rows there and back): nccl
+    # all_to_all 116 ms, allgather 57 ms, pairwise (shifted send/recv rounds) 10.7 ms -> pairwise
+    expert_exchange: Literal["pairwise", "allgather", "nccl"] = "pairwise"
     loss_chunk_tokens: int = 2048
     # --- checkpoints / logging
     save_steps: Optional[int] = None
