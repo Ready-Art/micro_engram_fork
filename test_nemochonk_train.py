@@ -118,6 +118,17 @@ def worker_shard(rank, world, port, q):
                 sm.end_step()
                 out.append(("shard: expert_combine bf16 loss close to the plain model (one extra bf16 rounding)",
                             float(total), float(loss_ref.detach())))
+            if not dropout:
+                for mode in ("pairwise", "nccl"):  # (allgather: the default, run below)
+                    mod = tiny_model()
+                    mod.train()
+                    sm = ShardedNemoChonk.from_module(mod, rank, world, torch.device("cpu"), chunk_tokens=16,
+                                                      expert_chunk=3, expert_exchange=mode)
+                    total, _ = sm.loss_sum(tokens, pos, labels)
+                    (total / count).backward()
+                    sm.end_step()
+                    out.append((f"shard: loss == plain model (expert_exchange {mode})", float(total),
+                                float(loss_ref.detach())))
             for prefetch, ep in ((True, True), (False, True), (True, False)):
                 mod = tiny_model(lora_dropout=dropout)
                 mod.train()
@@ -658,6 +669,39 @@ def test_config():
                   got == "[THINK]He is a mudwing.[/THINK]Always!</s>", repr(got))
 
 
+# --------------------------------------------------------------------------- exchange (3 ranks: pairwise / allgather == nccl)
+def worker_exchange(rank, world, port, q):
+    try:
+        _init(rank, world, port)
+        from micro_engram.nemochonk.experts import EPContext, Route
+
+        g = torch.Generator().manual_seed(10 + rank)
+        send = torch.randint(0, 6, (world,), generator=g)
+        send[(rank + 1) % world] = 0  # empty pairs too
+        rows = int(send.sum())
+        x = torch.randn(rows, 5, generator=g).bfloat16()
+        meta = torch.randn(rows, 3, generator=g)
+        res = {}
+        for mode in ("nccl", "pairwise", "allgather"):
+            ep = EPContext(rank, world, 12, 16.0, exchange=mode)
+            r = Route(send, ep)
+            got = r.go(x)
+            back = r.back(got * 2)
+            res[mode] = (got.float().numpy(), r.go(meta).numpy(), back.float().numpy())
+        ok = all((a == b).all() for m in ("pairwise", "allgather") for a, b in zip(res[m], res["nccl"]))
+        q.put((rank, ok and (res["nccl"][2] == 2 * x.float().numpy()).all(), None))
+    except Exception:
+        q.put((rank, False, traceback.format_exc()))
+
+
+def test_exchange():
+    res = _spawn(worker_exchange, 3, 29770)
+    for rank, ok, err in res:
+        check(f"exchange: rank {rank}: pairwise and allgather == nccl all_to_all (uneven, empty pairs, there and back)",
+              ok and not err, err or "")
+
+
+
 # --------------------------------------------------------------------------- zero (sharded AdamW state)
 def _zero_case(seed=0):
     g = torch.Generator().manual_seed(seed)
@@ -761,7 +805,7 @@ def test_zero():
 
 
 def main():
-    which = sys.argv[1:] or ["experts", "shard", "load", "zero", "data", "config", "train"]
+    which = sys.argv[1:] or ["experts", "exchange", "shard", "load", "zero", "data", "config", "train"]
     for w in which:
         globals()[f"test_{w}"]()
     bad = 0

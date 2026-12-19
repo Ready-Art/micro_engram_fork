@@ -155,7 +155,8 @@ class ShardedNemoChonk:
     sharded, LoRA real and replicated on `device`)."""
 
     def __init__(self, module, rank, world, device, chunk_tokens=2048, offload=None, prefetch=True,
-                 expert_parallel=True, expert_chunk=8, expert_combine="fp32", offload_keep=0):
+                 expert_parallel=True, expert_chunk=8, expert_combine="fp32", offload_keep=0,
+                 expert_exchange="allgather"):
         from .experts import EPContext
 
         self.module, self.cfg = module, module.cfg
@@ -166,7 +167,7 @@ class ShardedNemoChonk:
             for b, block in enumerate(module.layers):
                 if block.spec.ffn == "moe":
                     self.ep[b] = EPContext(rank, world, self.cfg.n_experts, self.cfg.clamp, expert_chunk,
-                                           expert_combine)
+                                           expert_combine, expert_exchange)
         self.shards = [BlockShard(blk, rank, world, device,
                                   skip=(lambda n: n.startswith("experts.")) if b in self.ep else None)
                        for b, blk in enumerate(module.layers)]

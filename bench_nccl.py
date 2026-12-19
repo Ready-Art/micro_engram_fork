@@ -5,6 +5,9 @@ sizes the NemoChonk trainer uses. Isolates transport speed from waiting-for-the-
     NCCL_P2P_LEVEL=SYS torchrun --nproc-per-node 6 bench_nccl.py
     NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,P2P NCCL_P2P_LEVEL=SYS torchrun --nproc-per-node 6 bench_nccl.py 2>&1 | grep -E "via|Channel|GB/s|bench"
 
+Then times the trainer's three expert exchanges (expert_exchange: nccl / pairwise / allgather) on
+expert-like rows, there and back: pick the fastest for the training config.
+
 Prints, per size: time per call and GB/s per GPU (bytes this GPU sends) for all_to_all_single (even
 split), all_gather_into_tensor, and all_to_all with uneven splits like the expert rows. NCCL_DEBUG=INFO
 shows the transport per GPU pair (P2P/direct, P2P/CUMEM, SHM = through host memory).
@@ -63,6 +66,33 @@ def main():
             print(f"[bench] {mb:4d} MB per GPU: all_to_all {a * 1e3:7.1f} ms ({sent / a:5.1f} GB/s) | "
                   f"all_gather {b * 1e3:7.1f} ms ({got_ag / b:5.1f} GB/s) | "
                   f"all_to_all uneven {c * 1e3:7.1f} ms ({sent / c:5.1f} GB/s)")
+    # the trainer's three expert exchanges (micro_engram/nemochonk/experts.py), on expert-like rows:
+    # [rows, 768] bf16, uneven split (+-30%), there and back
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from micro_engram.nemochonk.experts import _exchange
+
+    for mb in (16, 64):
+        rows = mb * 2**20 // (768 * 2)
+        g = torch.Generator().manual_seed(100 + rank)
+        w = 1 + 0.6 * (torch.rand(world, generator=g) - 0.5)
+        send = (w / w.sum() * rows).long()
+        send[-1] = rows - send[:-1].sum()
+        m = torch.empty(world * world, dtype=torch.long, device=dev)
+        dist.all_gather_into_tensor(m, send.to(dev))
+        counts = m.view(world, world).tolist()
+        back = [list(r) for r in zip(*counts)]
+        x = torch.randn(rows, 768, device=dev, dtype=torch.bfloat16)
+        line = []
+        for mode in ("nccl", "pairwise", "allgather"):
+            def run():
+                y = _exchange(x, counts, rank, None if world == 1 else dist.group.WORLD, mode)
+                _exchange(y, back, rank, None if world == 1 else dist.group.WORLD, mode)
+            t = torch.tensor([bench(run, iters=5, warmup=2)], device=dev)
+            dist.all_reduce(t, op=dist.ReduceOp.MAX)
+            line.append(f"{mode} {t.item() * 1e3:7.1f} ms")
+        if rank == 0:
+            print(f"[bench] expert exchange there+back, {mb} MB of rows per GPU: " + " | ".join(line))
     dist.destroy_process_group()
 
 

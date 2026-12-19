@@ -135,8 +135,11 @@ def expert_mlp(x, eid, w, clamp, chunk=8, grad_y=None, tile_rows=TILE_ROWS):
 class EPContext:
     """This rank's experts of one MoE layer and how to reach the others."""
 
-    def __init__(self, rank, world, n_experts, clamp, chunk=8, combine="fp32"):
+    def __init__(self, rank, world, n_experts, clamp, chunk=8, combine="fp32", exchange="allgather"):
         self.rank, self.world, self.clamp, self.chunk = rank, world, clamp, chunk
+        if exchange not in EXCHANGES:
+            raise ValueError(f"expert_exchange must be one of {EXCHANGES}, not {exchange!r}")
+        self.exchange = exchange
         # the owner's partial sums (its experts of a token, weighted) go back in fp32: exactly the plain
         # model's fp32 combine. bf16 halves that exchange but rounds each rank's share once more.
         if combine not in ("fp32", "bf16"):
@@ -153,12 +156,84 @@ class EPContext:
         return _group(self.world)
 
 
-def _a2a(x, recv, send, group):
+EXCHANGES = ("pairwise", "allgather", "nccl")
+
+
+class Route:
+    """Who sends how many rows to whom, for one exchange and its way back. counts [w, w]: row i =
+    rows rank i sends to each rank (one small all_gather: cheap on every transport)."""
+
+    def __init__(self, send_t, ep):
+        self.ep, self.rank, self.world = ep, ep.rank, ep.world
+        self.group = ep.group if ep.world > 1 else None
+        if self.group is None:
+            self.counts = [send_t.tolist()]
+        else:
+            m = torch.empty(self.world * self.world, dtype=send_t.dtype, device=send_t.device)
+            dist.all_gather_into_tensor(m, send_t.contiguous(), group=self.group)
+            self.counts = m.view(self.world, self.world).tolist()
+        self.send = self.counts[self.rank]
+        self.recv = [self.counts[j][self.rank] for j in range(self.world)]
+
+    def go(self, x):
+        """This rank's rows (grouped by destination, `send` sizes) -> the rows sent to it, by source."""
+        return _exchange(x, self.counts, self.rank, self.group, self.ep.exchange)
+
+    def back(self, x):
+        """The way back: rows grouped by source (`recv` sizes) -> returned to their senders."""
+        t = [list(r) for r in zip(*self.counts)]
+        return _exchange(x, t, self.rank, self.group, self.ep.exchange)
+
+
+def _exchange(x, counts, rank, group, mode):
+    """all_to_all of rows: counts[i][j] = rows rank i sends to rank j; x holds this rank's rows in
+    destination order. Three ways to do it (the same result), because on the owner's 6x3090 NCCL's
+    all_to_all runs at 0.4 GB/s while its ring all_gather runs at 10 GB/s (bench_nccl.py, 2026-12-19):
+      nccl       dist.all_to_all_single
+      pairwise   world-1 rounds, round s: send to rank+s, receive from rank-s (ring-like traffic)
+      allgather  every rank all_gathers its whole (padded) send buffer and keeps its share
+                 (~world x the bytes, at ring speed)"""
     if group is None:
         return x
-    out = x.new_empty((sum(recv),) + tuple(x.shape[1:]))
-    dist.all_to_all_single(out, x.contiguous(), recv, send, group=group)
-    return out
+    world = len(counts)
+    send = counts[rank]
+    recv = [counts[j][rank] for j in range(world)]
+    x = x.contiguous()
+    tail = tuple(x.shape[1:])
+    if mode == "nccl":
+        out = x.new_empty((sum(recv),) + tail)
+        dist.all_to_all_single(out, x, recv, send, group=group)
+        return out
+    if mode == "pairwise":
+        out = x.new_empty((sum(recv),) + tail)
+        xs, outs = list(torch.split(x, send)), list(torch.split(out, recv))
+        outs[rank].copy_(xs[rank])
+        for s in range(1, world):
+            dst, src = (rank + s) % world, (rank - s) % world
+            ops = []
+            if send[dst]:
+                ops.append(dist.P2POp(dist.isend, xs[dst], dst, group))
+            if recv[src]:
+                ops.append(dist.P2POp(dist.irecv, outs[src], src, group))
+            if ops:
+                for req in dist.batch_isend_irecv(ops):
+                    req.wait()
+        return out
+    if mode == "allgather":
+        totals = [sum(r) for r in counts]
+        mx = max(totals)
+        if mx == 0:
+            return x.new_empty((0,) + tail)
+        pad = x.new_zeros((mx,) + tail)
+        pad[:x.shape[0]] = x
+        full = x.new_empty((world * mx,) + tail)
+        dist.all_gather_into_tensor(full, pad, group=group)
+        parts = []
+        for j in range(world):
+            off = j * mx + sum(counts[j][:rank])
+            parts.append(full[off:off + counts[j][rank]])
+        return torch.cat(parts)
+    raise ValueError(f"expert_exchange must be one of {EXCHANGES}, not {mode!r}")
 
 
 class _ExpertParallel(torch.autograd.Function):
@@ -173,7 +248,6 @@ class _ExpertParallel(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, ids, weights, ep, w):
-        group = ep.group if ep.world > 1 else None
         T, k = ids.shape
         owner = ids // ep.per                                                   # [T, k]
         key = torch.arange(T, device=x.device)[:, None] * ep.world + owner
@@ -185,26 +259,20 @@ class _ExpertParallel(torch.autograd.Function):
         meta[inv, slot] = (ids - owner * ep.per).reshape(-1).float()           # local expert id per slot
         meta[inv, k + slot] = weights.reshape(-1).float()                      # its routing weight
         order = torch.argsort(pair_owner, stable=True)
-        send_t = torch.bincount(pair_owner, minlength=ep.world)
-        if group is not None:
-            recv_t = torch.empty_like(send_t)
-            dist.all_to_all_single(recv_t, send_t, group=group)
-        else:
-            recv_t = send_t
-        send, recv = send_t.tolist(), recv_t.tolist()
-        xr = _a2a(x[pair_tok[order]], recv, send, group)                       # [R, L]
-        mr = _a2a(meta[order], recv, send, group)                              # [R, 2k]
+        route = Route(torch.bincount(pair_owner, minlength=ep.world), ep)
+        xr = route.go(x[pair_tok[order]])                                       # [R, L]
+        mr = route.go(meta[order])                                              # [R, 2k]
         ar, aj = (mr[:, :k] >= 0).nonzero(as_tuple=True)                       # assignments on this rank
         e = mr[ar, aj].long()
         wa = mr[ar, k + aj]
         y = expert_mlp(xr[ar], e, w, ep.clamp, ep.chunk)
         yr = torch.zeros(xr.shape, dtype=torch.float32, device=x.device)
         yr.index_add_(0, ar, y.float() * wa[:, None])
-        yb = _a2a(yr if ep.combine_fp32 else yr.to(x.dtype), send, recv, group)                           # back, in send order
+        yb = route.back(yr if ep.combine_fp32 else yr.to(x.dtype))                           # back, in send order
         out = torch.zeros(T, x.shape[1], dtype=torch.float32, device=x.device)
         out.index_add_(0, pair_tok[order], yb.float())
         ep.rows_received += int(ar.numel())
-        ctx.ep, ctx.w, ctx.send, ctx.recv, ctx.k = ep, w, send, recv, k
+        ctx.ep, ctx.w, ctx.route, ctx.k = ep, w, route, k
         ctx.save_for_backward(xr, ar, aj, e, wa, order, pair_tok, inv, slot)
         return out.to(x.dtype)
 
@@ -212,8 +280,8 @@ class _ExpertParallel(torch.autograd.Function):
     def backward(ctx, g):
         xr, ar, aj, e, wa, order, pair_tok, inv, slot = ctx.saved_tensors
         ep, k = ctx.ep, ctx.k
-        group = ep.group if ep.world > 1 else None
-        gr = _a2a(g.to(xr.dtype)[pair_tok[order]], ctx.recv, ctx.send, group)  # [R, L]
+        route = ctx.route
+        gr = route.go(g.to(xr.dtype)[pair_tok[order]])                          # [R, L]
         ga = gr[ar]                                                             # dL/d(out row) per assignment
         gy = (ga.float() * wa[:, None]).to(xr.dtype)                            # dL/dy_e = w_e g
         gx_a, y = expert_mlp(xr[ar], e, ctx.w, ep.clamp, ep.chunk, grad_y=gy)
@@ -221,8 +289,8 @@ class _ExpertParallel(torch.autograd.Function):
         gxr.index_add_(0, ar, gx_a.float())
         gwr = torch.zeros(xr.shape[0], k, dtype=torch.float32, device=xr.device)
         gwr[ar, aj] = (ga.float() * y.float()).sum(-1)                         # dL/dw_e = <g, y_e>
-        gxb = _a2a(gxr if ep.combine_fp32 else gxr.to(xr.dtype), ctx.send, ctx.recv, group)
-        gwb = _a2a(gwr, ctx.send, ctx.recv, group)
+        gxb = route.back(gxr if ep.combine_fp32 else gxr.to(xr.dtype))
+        gwb = route.back(gwr)
         T = g.shape[0]
         gx = torch.zeros(T, xr.shape[1], dtype=torch.float32, device=xr.device)
         gx.index_add_(0, pair_tok[order], gxb.float())
