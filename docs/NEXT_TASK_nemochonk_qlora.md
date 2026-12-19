@@ -129,6 +129,25 @@ the block inputs: 2.8 GiB per GPU at 4096 tokens, 5.6 GiB at 8192 (x6 GPUs).
 Found on the way: a cache race in `prepare` (micro_engram.train too): a rank that found the cache file
 rank 0 had just written skipped the barrier rank 0 was waiting in. Only rank 0 checks now.
 
+## Phase 4 (2026-12-19, CPU-tested): expert parallelism + grouped experts
+
+First 6x3090 run (owner config: r=128 rsLoRA, 8192 tokens, 18 rows/step): works, loss ~1.56, peak 20.9
+GiB/GPU, ~150 s/step (~550 trained tok/s, ~65 h/epoch). Profile of one step (3 micro-batches): all-gathers
+59 s (28%, the MXFP4 experts are 48 of the 57 GB, gathered 6x per step), the per-expert loop ~70 s (~35%,
+~130k FrozenMXFP4Linear calls, >1M kernels; CPU busy the whole step), block-input offload DtoH 36 s (17%,
+~4 GB/s per card: 6 cards share the host PCIe), attention + big matmuls ~20 s.
+
+`nemochonk/experts.py` (switches `expert_parallel`, default on, and `expert_chunk`, default 8):
+- every rank keeps experts [r*86, (r+1)*86) of every MoE layer (7.4 GiB) for good; they leave the gathered
+  bytes (gathered per pass: ~50 -> 6.4 GiB; largest block 1.77 -> 0.26 GiB). `_ExpertParallel`: the
+  (token, expert) rows go to the owner by all_to_all, come back by all_to_all; backward the same with the
+  gradients. Routing weights and the combine stay plain autograd (router-weight gradient unchanged).
+- the owner sorts its rows by expert, runs `expert_chunk` experts per padded bmm pair (dequant through a
+  256-entry byte table, bit-identical to dequant_mxfp4); the backward recomputes per chunk.
+Tests: fast dequant bit-exact; grouped forward/backward == per-row reference (exact on CPU); 3-rank sharded
+model with EP == plain model (loss identical to the non-EP path, grads within bf16 noise); each rank reads
+and keeps only its experts. Next: re-profile on the 3090s; then decide offloading and a fused MXFP4 kernel.
+
 ## Phases still to do
 
 2. Real weights on the 6x3090: load (per-rank, sharded), eval loss on held-out text + greedy generation,

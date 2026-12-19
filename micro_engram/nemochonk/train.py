@@ -74,6 +74,8 @@ class NemoChonkTrainConfig(BaseModel):
     seed: int = 42
     activation_offloading: bool = True                # block inputs to pinned CPU memory (~18 KB/token/block)
     prefetch_blocks: bool = True                      # gather the next block while this one runs
+    expert_parallel: bool = True                      # each GPU keeps 1/world of the routed experts (tokens all_to_all)
+    expert_chunk: int = 8                             # experts computed together (padded bmm) per kernel group
     loss_chunk_tokens: int = 2048
     # --- checkpoints / logging
     save_steps: Optional[int] = None
@@ -222,7 +224,8 @@ def build_model(cfg, rank, world, device, offload=None):
     materialize_lora(module, cfg.seed)
     return ShardedNemoChonk.from_checkpoint(module, cfg.base_model, rank, world, device,
                                             chunk_tokens=cfg.loss_chunk_tokens, offload=offload,
-                                            prefetch=cfg.prefetch_blocks)
+                                            prefetch=cfg.prefetch_blocks, expert_parallel=cfg.expert_parallel,
+                                            expert_chunk=cfg.expert_chunk)
 
 
 def adapter_config(cfg):

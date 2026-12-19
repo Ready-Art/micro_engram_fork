@@ -108,17 +108,17 @@ def worker_shard(rank, world, port, q):
                 dist.all_reduce(g)
                 g /= count
             floor = max(float((g_floor[k] - g_ref[k]).norm() / g_ref[k].norm().clamp_min(1e-12)) for k in g_ref)
-            for prefetch in (True, False):
+            for prefetch, ep in ((True, True), (False, True), (True, False)):
                 mod = tiny_model(lora_dropout=dropout)
                 mod.train()
                 sm = ShardedNemoChonk.from_module(mod, rank, world, torch.device("cpu"), chunk_tokens=16,
-                                                  prefetch=prefetch)
+                                                  prefetch=prefetch, expert_parallel=ep, expert_chunk=3)
                 if dropout:
                     torch.manual_seed(7 + rank)
                 total, n = sm.loss_sum(tokens, pos, labels)
                 (total / count).backward()
                 sm.end_step()
-                tag = f"dropout {dropout}, prefetch {prefetch}"
+                tag = f"dropout {dropout}, prefetch {prefetch}, expert parallel {ep}"
                 out.append((f"shard: loss == plain model ({tag})", float(total), float(loss_ref.detach())))
                 g = _lora_grads(sm.lora_named_parameters())
                 for t in g.values():
@@ -130,7 +130,12 @@ def worker_shard(rank, world, port, q):
                 zero = sum(1 for k in g_ref if g_ref[k].abs().max() == 0)
                 out.append((f"shard: LoRA grads == plain model ({tag}; {len(g)} tensors, {zero} zero)",
                             worst, set(g) == set(g_ref)))
-                frozen_left = [k for k, p in mod.layers.named_parameters() if not p.requires_grad and not p.is_meta]
+                frozen_left = [k for k, p in mod.layers.named_parameters()
+                               if not p.requires_grad and not p.is_meta and ".experts." not in k]
+                if ep:  # this rank's experts only, the others never on this rank
+                    held = {mod.layers[b].experts.w1_packed.shape[0] for b in sm.ep}
+                    out.append((f"shard: each rank holds only its own experts ({tag})",
+                                0 if held == {sm.ep[next(iter(sm.ep))].n_local} else 1, None))
                 out.append((f"shard: no frozen block tensor left outside the shards ({tag})", len(frozen_left), None))
         q.put((rank, out, None))
     except Exception:
@@ -159,6 +164,41 @@ def test_shard():
                 check(name, a < 5e-2 and b, f"max rel err {a:.2e}")
             else:
                 check(name, a == 0, f"{a} left")
+
+
+# --------------------------------------------------------------------------- experts (grouped compute, one process)
+def test_experts():
+    from micro_engram.nemochonk.experts import dequant_mxfp4_fast, expert_mlp
+    from micro_engram.nemochonk.model import RoutedExperts, clamped_relu2
+    from micro_engram.nemochonk.quant import dequant_mxfp4, mxfp4_linear, quant_mxfp4
+
+    g = torch.Generator().manual_seed(4)
+    w = torch.randn(6, 96, 64, generator=g) * 0.3
+    w[0, 0, :32] = 0  # an all-zero block
+    packed, scale = quant_mxfp4(w)
+    check("experts: fast dequant == dequant_mxfp4, bit for bit (bf16)",
+          torch.equal(dequant_mxfp4_fast(packed, scale), dequant_mxfp4(packed, scale)))
+    E, L, H = 7, 64, 96
+    w1p, w1s = quant_mxfp4(torch.randn(E, H, L, generator=g) * L ** -0.5)
+    w2p, w2s = quant_mxfp4(torch.randn(E, L, H, generator=g) * H ** -0.5)
+    x = torch.randn(50, L, generator=g).bfloat16()
+    eid = torch.randint(0, E - 1, (50,), generator=g)  # expert E-1 gets no rows
+    ref = torch.stack([mxfp4_linear(clamped_relu2(mxfp4_linear(x[i:i + 1], w1p[e], w1s[e]), 16.0), w2p[e], w2s[e])[0]
+                       for i, e in enumerate(eid.tolist())])
+    for chunk in (1, 3, 8):
+        y = expert_mlp(x, eid, (w1p, w1s, w2p, w2s), 16.0, chunk)
+        check(f"experts: grouped forward == per-row reference (chunk {chunk})", max_rel(y, ref) < 1e-2,
+              f"max rel {max_rel(y, ref):.1e}")
+    xr = x.clone().requires_grad_(True)
+    gy = torch.randn(50, L, generator=g).bfloat16()
+    yr = torch.stack([mxfp4_linear(clamped_relu2(mxfp4_linear(xr[i:i + 1], w1p[e], w1s[e]), 16.0), w2p[e], w2s[e])[0]
+                      for i, e in enumerate(eid.tolist())])
+    (gref,) = torch.autograd.grad(yr, xr, gy)
+    gx = expert_mlp(x, eid, (w1p, w1s, w2p, w2s), 16.0, 3, grad_y=gy)
+    check("experts: grouped backward (recomputed per chunk) == autograd of the reference", max_rel(gx, gref) < 2e-2,
+          f"max rel {max_rel(gx, gref):.1e}")
+    _ = RoutedExperts
+
 
 
 # --------------------------------------------------------------------------- load
@@ -195,6 +235,11 @@ def worker_load(rank, world, port, path, q):
         n_exp = sum(1 for r in reads if ".experts." in r)
         own = sum(sh.overlaps(name, e) for sh in loaded.shards for name, (_, shape, _) in sh.entries.items()
                   if name.startswith("experts.") for e in range(shape[0]))
+        own += sum(ctx.n_local * 4 for ctx in loaded.ep.values())  # expert parallel: its experts x 4 tensors
+        from micro_engram.nemochonk.shard import EXPERT_LEAVES
+        same = same and all(torch.equal(getattr(cut.module.layers[b].experts, leaf),
+                                        getattr(loaded.module.layers[b].experts, leaf))
+                            for b in loaded.ep for leaf in EXPERT_LEAVES)
         q.put((rank, (same, vocab, small, n_exp, own), None))
     except Exception:
         q.put((rank, None, traceback.format_exc()))
@@ -222,9 +267,9 @@ def test_load():
             continue
         same, vocab, small, n_exp, own = r
         reads += n_exp
-        check(f"load: rank {rank} shards from the checkpoint == cut from the module", same and vocab and small,
+        check(f"load: rank {rank} shards + its experts from the checkpoint == cut from the module", same and vocab and small,
               f"blocks {same}, vocab {vocab}, norm {small}")
-        check(f"load: rank {rank} reads only the expert tensors it holds bytes of", n_exp == own,
+        check(f"load: rank {rank} reads only the expert tensors it holds", n_exp == own,
               f"{n_exp} read, {own} held")
     check("load: the ranks together read each expert tensor about once", reads <= total_exp + 4 * world,
           f"{reads} reads of {total_exp} tensors")
@@ -683,7 +728,7 @@ def test_zero():
 
 
 def main():
-    which = sys.argv[1:] or ["shard", "load", "zero", "data", "config", "train"]
+    which = sys.argv[1:] or ["experts", "shard", "load", "zero", "data", "config", "train"]
     for w in which:
         globals()[f"test_{w}"]()
     bad = 0

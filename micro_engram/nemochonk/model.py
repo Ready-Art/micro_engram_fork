@@ -230,9 +230,13 @@ class RoutedExperts(nn.Module):
         self.w2_packed = _frozen(E, L, Hx // 2, dtype=torch.uint8)
         self.w2_scale = _frozen(E, L, Hx // 32, dtype=torch.uint8)
         self.clamp = cfg.clamp
+        self.ep = None  # experts.EPContext when sharded for training: this module then holds only its experts
 
     def forward(self, x, ids, weights):
         """x [T, L], ids [T, k], weights [T, k] fp32 -> [T, L]."""
+        if self.ep is not None:
+            from .experts import routed_experts_ep
+            return routed_experts_ep(self, x, ids, weights)
         T, k = ids.shape
         flat = ids.flatten()
         order = torch.argsort(flat, stable=True)

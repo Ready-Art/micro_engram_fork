@@ -33,6 +33,7 @@ from .checkpoint import fit_tensor, iter_checkpoint
 from .gdp import doc_starts_from_positions
 
 ALIGN = 64
+EXPERT_LEAVES = ("w1_packed", "w1_scale", "w2_packed", "w2_scale")
 
 
 def _align(n, a=ALIGN):
@@ -48,12 +49,14 @@ class BlockShard:
 
     entries: name -> (dtype, shape, byte offset). Rank r owns bytes [r*per, (r+1)*per)."""
 
-    def __init__(self, module, rank, world, device):
+    def __init__(self, module, rank, world, device, skip=None):
         self.rank, self.world, self.device = rank, world, device
         self.entries, off = {}, 0
         for name, p in module.named_parameters():
             if p.requires_grad:
                 continue  # LoRA: replicated, trained
+            if skip is not None and skip(name):
+                continue  # routed experts under expert parallelism: kept whole by their owner
             self.entries[name] = (p.dtype, tuple(p.shape), off)
             off += _align(_nbytes(p.shape, p.dtype))
         self.total = off
@@ -151,10 +154,21 @@ class ShardedNemoChonk:
     """Training-time NemoChonk: `module` is the model structure (frozen tensors on `meta` once
     sharded, LoRA real and replicated on `device`)."""
 
-    def __init__(self, module, rank, world, device, chunk_tokens=2048, offload=None, prefetch=True):
+    def __init__(self, module, rank, world, device, chunk_tokens=2048, offload=None, prefetch=True,
+                 expert_parallel=True, expert_chunk=8):
+        from .experts import EPContext
+
         self.module, self.cfg = module, module.cfg
         self.rank, self.world, self.device = rank, world, device
-        self.shards = [BlockShard(b, rank, world, device) for b in module.layers]
+        # expert parallelism: every rank keeps its own experts of every MoE layer (never gathered)
+        self.ep = {}
+        if expert_parallel:
+            for b, block in enumerate(module.layers):
+                if block.spec.ffn == "moe":
+                    self.ep[b] = EPContext(rank, world, self.cfg.n_experts, self.cfg.clamp, expert_chunk)
+        self.shards = [BlockShard(blk, rank, world, device,
+                                  skip=(lambda n: n.startswith("experts.")) if b in self.ep else None)
+                       for b, blk in enumerate(module.layers)]
         self.prefetch = _Prefetch(self.shards) if prefetch else None
         self.offload = offload
         self.chunk_tokens = chunk_tokens
@@ -198,8 +212,12 @@ class ShardedNemoChonk:
         self = cls(module, rank, world, device, **kw)
         for b, block in enumerate(module.layers):
             for name, p in block.named_parameters():
-                if not p.requires_grad:
+                if not p.requires_grad and name in self.shards[b].entries:
                     self.shards[b].write(name, p.data)
+        for b, ctx in self.ep.items():
+            ex = module.layers[b].experts
+            self._install_experts(b, {leaf: getattr(ex, leaf).data[ctx.lo:ctx.lo + ctx.n_local]
+                                      for leaf in EXPERT_LEAVES})
         start, rows = row_range(self.cfg.vocab_size, rank, world)
         self._set_vocab(module.tok_embeddings[start:start + rows].to(device),
                         module.head_weight()[start:start + rows].to(device))
@@ -222,6 +240,8 @@ class ShardedNemoChonk:
         small = self._small()
         seen = [set() for _ in self.shards]
         expert_rows = {}
+        for b in self.ep:
+            self._install_experts(b, None)
 
         def block_of(pname):
             if not pname.startswith("layers."):
@@ -233,6 +253,9 @@ class ShardedNemoChonk:
             b, rest = block_of(pname)
             if b is None:
                 return True
+            if b in self.ep and rest.startswith("experts."):
+                ctx = self.ep[b]
+                return slot is not None and ctx.lo <= slot[0] < ctx.lo + ctx.n_local
             if rest not in self.shards[b].entries:
                 raise KeyError(f"checkpoint tensor -> {pname} has no parameter")
             return self.shards[b].overlaps(rest, None if slot is None else slot[0])
@@ -251,6 +274,12 @@ class ShardedNemoChonk:
                 continue
             t = load()
             sh = self.shards[b]
+            if slot is not None and b in self.ep:
+                if t.dtype != torch.uint8:
+                    raise TypeError(f"{name}: routed experts must be packed MXFP4 (uint8), got {t.dtype}")
+                getattr(module.layers[b].experts, rest.removeprefix("experts."))[slot[0] - self.ep[b].lo].copy_(t)
+                expert_rows[(b, rest)] = expert_rows.get((b, rest), 0) + 1
+                continue
             if slot is not None:
                 if t.dtype != torch.uint8:
                     raise TypeError(f"{name}: routed experts must be packed MXFP4 (uint8), got {t.dtype}")
@@ -272,6 +301,11 @@ class ShardedNemoChonk:
                         missing.append(f"layers.{b}.{rest} ({expert_rows.get((b, rest), 0)}/{want} experts)")
                 elif rest not in seen[b]:
                     missing.append(f"layers.{b}.{rest}")
+        for b, ctx in self.ep.items():
+            for leaf in EXPERT_LEAVES:
+                got = expert_rows.get((b, "experts." + leaf), 0)
+                if got != ctx.n_local:
+                    missing.append(f"layers.{b}.experts.{leaf} ({got}/{ctx.n_local} of this rank's experts)")
         head = self.head_weight_name()
         for need in {"tok_embeddings", head}:
             if need not in vocab_local:
@@ -283,10 +317,29 @@ class ShardedNemoChonk:
         self._lora_to_device()
         return self
 
+    def _install_experts(self, b, local):
+        """This rank's experts of MoE block b as the RoutedExperts module's own parameters (on the
+        device, rows lo .. lo + n_local of the full stack); `local` None: zeros, filled by the loader."""
+        ex = self.module.layers[b].experts
+        for leaf in EXPERT_LEAVES:
+            p = getattr(ex, leaf)
+            shape = (self.ep[b].n_local,) + tuple(p.shape[1:])
+            t = torch.zeros(shape, dtype=p.dtype, device=self.device) if local is None else \
+                local[leaf].to(self.device).clone()
+            setattr(ex, leaf, torch.nn.Parameter(t, requires_grad=False))
+        ex.ep = self.ep[b]
+
+    def expert_bytes(self):
+        return sum(getattr(self.module.layers[b].experts, leaf).numel()
+                   for b in self.ep for leaf in EXPERT_LEAVES)
+
     def _drop_frozen(self):
-        """Frozen block tensors live in the shards only: the module keeps `meta` placeholders."""
-        for block in self.module.layers:
+        """Frozen block tensors live in the shards only: the module keeps `meta` placeholders
+        (except this rank's routed experts under expert parallelism, which it keeps for good)."""
+        for b, block in enumerate(self.module.layers):
             for mod in block.modules():
+                if getattr(mod, "ep", None) is not None:
+                    continue
                 for leaf, p in list(mod._parameters.items()):
                     if p is not None and not p.requires_grad and not p.is_meta:
                         mod._parameters[leaf] = torch.nn.Parameter(
@@ -307,7 +360,7 @@ class ShardedNemoChonk:
         return [p for _, p in self.lora_named_parameters()]
 
     def shard_bytes(self):
-        return sum(s.local.numel() for s in self.shards) + sum(
+        return self.expert_bytes() + sum(s.local.numel() for s in self.shards) + sum(
             v.weight.numel() * v.weight.element_size() for v in (self.embed, self.head))
 
     # ---------------------------------------------------------------- running
