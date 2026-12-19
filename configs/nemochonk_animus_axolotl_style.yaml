@@ -4,6 +4,8 @@
 # Not Axolotl: no transformers class exists for NemoChonk, so there is no decoder layer to give FSDP2.
 # The trainer byte-shards the frozen base itself; the Axolotl-only keys below (4-bit, FSDP, plugins,
 # kernels) are accepted and listed in one warning. lora_target_modules / train_embeddings / lm_head are refused.
+# activation_offloading is OFF unless set (as in Axolotl); fsdp_config.offload_params does not turn it on.
+# If 8192 OOMs: activation_offloading: true + activation_offload_keep: 20 (half the block inputs stay on the GPU).
 # export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # export NCCL_P2P_LEVEL=SYS
 # export TORCH_CPP_LOG_LEVEL=ERROR

@@ -72,7 +72,7 @@ class NemoChonkTrainConfig(BaseModel):
     adam_epsilon: float = 1e-8
     max_grad_norm: float = 1.0
     seed: int = 42
-    activation_offloading: bool = True                # block inputs to pinned CPU memory (~18 KB/token/block)
+    activation_offloading: bool = False               # block inputs to pinned CPU memory (~18 KB/token/block); off like Axolotl
     prefetch_blocks: bool = True                      # gather the next block while this one runs
     expert_parallel: bool = True                      # each GPU keeps 1/world of the routed experts (tokens all_to_all)
     expert_chunk: int = 8                             # expert tiles computed together (padded bmm) per kernel group
@@ -311,6 +311,17 @@ class Trainer:
               f"LoRA r={cfg.lora_r}{' (rsLoRA)' if cfg.peft_use_rslora else ''} on {', '.join(cfg.lora_groups)}: "
               f"{n_lora / 1e6:.1f}M params (replicated, {2 * n_lora * 4 / 2**30:.2f} GiB with grads), "
               f"AdamW state sharded: {opt_gib:.2f} GiB on this GPU")
+        n_blocks = len(self.model.shards)
+        per_block = cfg.micro_batch_size * cfg.sequence_len * self.model.cfg.n_streams * self.model.cfg.dim * 2 / 2**30
+        if cfg.activation_offloading:
+            kept = min(cfg.activation_offload_keep, n_blocks)
+            _log0(f"[nemochonk] activation offloading: ON, {n_blocks - kept} of {n_blocks} block inputs to pinned "
+                  f"CPU RAM ({(n_blocks - kept) * per_block:.2f} GiB per GPU), {kept} kept on the GPU "
+                  f"(activation_offload_keep)")
+        else:
+            _log0(f"[nemochonk] activation offloading: OFF (Axolotl's default): {n_blocks} block inputs stay on the "
+                  f"GPU ({n_blocks * per_block:.2f} GiB per micro-batch); if it OOMs: activation_offloading: true, "
+                  f"activation_offload_keep: N keeps the last N on the GPU")
         _log0(f"[nemochonk] {len(self.samples):,} samples, {len(self.plan.bins(0)):,} rows of {cfg.sequence_len} "
               f"tokens, {self.plan.per_step} rows per step, {self.total_steps} steps; warmup {warm}")
         if self.device.type == "cuda":
