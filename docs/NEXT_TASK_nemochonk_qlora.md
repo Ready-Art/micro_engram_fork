@@ -148,6 +148,18 @@ Tests: fast dequant bit-exact; grouped forward/backward == per-row reference (ex
 model with EP == plain model (loss identical to the non-EP path, grads within bf16 noise); each rank reads
 and keeps only its experts. Next: re-profile on the 3090s; then decide offloading and a fused MXFP4 kernel.
 
+### Phase 4b (2026-12-19): second profile -> deduplicated exchange, partial offload, imbalance stat
+
+EP run: peak 16.9 GiB (was 20.9), 142 s/step (was 150). Profile: all_to_all 69 s (38%, 840 calls), gathers
+23.5 s (was 59), offload DtoH 20 s, compute ~50 s; the per-expert kernels are gone, the time moved to the
+exchange (rows were one per (token, expert) = 10 per token; NCCL time includes waiting for the busiest rank).
+- one row per (token, owner rank) (~5 per token): the owner applies the routing weights and sums its experts
+  in fp32, and in the backward returns the input-row and routing-weight gradients (<g, y_e>). Results go back
+  in fp32 by default (`expert_combine: fp32`: exact vs the plain model, exchange 75% of before);
+  `expert_combine: bf16` halves it (50%) at one extra bf16 rounding per rank's share (tiny model: loss rel 6e-4).
+- `activation_offload_keep: N`: the last N block inputs stay on the GPU (~150 MB each at 8192).
+- log: `ep_rows_max_over_mean` (expert rows per GPU, max / mean: 1.0 = balanced).
+
 ## Phases still to do
 
 2. Real weights on the 6x3090: load (per-rank, sharded), eval loss on held-out text + greedy generation,

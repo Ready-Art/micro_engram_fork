@@ -136,7 +136,7 @@ class _Block(torch.autograd.Function):
         with torch.no_grad():
             out = model.run_block(i, streams, nxt=i + 1)
         ctx.model, ctx.i = model, i
-        ctx.saved = model.stash(streams)
+        ctx.saved = model.stash(streams, i)
         return out
 
     @staticmethod
@@ -155,7 +155,7 @@ class ShardedNemoChonk:
     sharded, LoRA real and replicated on `device`)."""
 
     def __init__(self, module, rank, world, device, chunk_tokens=2048, offload=None, prefetch=True,
-                 expert_parallel=True, expert_chunk=8):
+                 expert_parallel=True, expert_chunk=8, expert_combine="fp32", offload_keep=0):
         from .experts import EPContext
 
         self.module, self.cfg = module, module.cfg
@@ -165,12 +165,14 @@ class ShardedNemoChonk:
         if expert_parallel:
             for b, block in enumerate(module.layers):
                 if block.spec.ffn == "moe":
-                    self.ep[b] = EPContext(rank, world, self.cfg.n_experts, self.cfg.clamp, expert_chunk)
+                    self.ep[b] = EPContext(rank, world, self.cfg.n_experts, self.cfg.clamp, expert_chunk,
+                                           expert_combine)
         self.shards = [BlockShard(blk, rank, world, device,
                                   skip=(lambda n: n.startswith("experts.")) if b in self.ep else None)
                        for b, blk in enumerate(module.layers)]
         self.prefetch = _Prefetch(self.shards) if prefetch else None
         self.offload = offload
+        self.offload_keep = max(0, int(offload_keep))  # the last N blocks' inputs stay on the GPU
         self.chunk_tokens = chunk_tokens
         self.embed = self.head = None
         self.ctx = None
@@ -373,8 +375,9 @@ class ShardedNemoChonk:
         pos, cu, doc = self.ctx
         return functional_call(self.module.layers[i], params, (streams, pos, cu, doc), strict=False)
 
-    def stash(self, t):
-        return self.offload.pack(t) if self.offload is not None else t
+    def stash(self, t, i=None):
+        keep = i is not None and i >= len(self.shards) - self.offload_keep  # needed first by the backward
+        return self.offload.pack(t) if self.offload is not None and not keep else t
 
     def unstash(self, packed):
         return self.offload.unpack(packed) if self.offload is not None else packed

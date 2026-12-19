@@ -75,7 +75,9 @@ class NemoChonkTrainConfig(BaseModel):
     activation_offloading: bool = True                # block inputs to pinned CPU memory (~18 KB/token/block)
     prefetch_blocks: bool = True                      # gather the next block while this one runs
     expert_parallel: bool = True                      # each GPU keeps 1/world of the routed experts (tokens all_to_all)
-    expert_chunk: int = 8                             # experts computed together (padded bmm) per kernel group
+    expert_chunk: int = 8                             # expert tiles computed together (padded bmm) per kernel group
+    expert_combine: Literal["fp32", "bf16"] = "fp32"  # dtype of each GPU's partial expert sums sent back (bf16: half the bytes)
+    activation_offload_keep: int = 0                  # with offloading: the last N blocks' inputs stay on the GPU
     loss_chunk_tokens: int = 2048
     # --- checkpoints / logging
     save_steps: Optional[int] = None
@@ -225,7 +227,8 @@ def build_model(cfg, rank, world, device, offload=None):
     return ShardedNemoChonk.from_checkpoint(module, cfg.base_model, rank, world, device,
                                             chunk_tokens=cfg.loss_chunk_tokens, offload=offload,
                                             prefetch=cfg.prefetch_blocks, expert_parallel=cfg.expert_parallel,
-                                            expert_chunk=cfg.expert_chunk)
+                                            expert_chunk=cfg.expert_chunk, expert_combine=cfg.expert_combine,
+                                            offload_keep=cfg.activation_offload_keep)
 
 
 def adapter_config(cfg):
@@ -386,6 +389,7 @@ class Trainer:
             if self.global_step % cfg.logging_steps == 0 or self.global_step == self.total_steps:
                 dt = time.time() - t_last
                 logs.update(self._memory())
+                logs.update(self._ep_load())
                 logs.update({"epoch": round(self.epoch + self.step_in_epoch / max(1, n_ep), 4),
                              "step": self.global_step, "s_per_step": round(dt / cfg.logging_steps, 2),
                              "trained_tokens_per_s": round(toks / max(dt, 1e-9), 1)})
@@ -433,6 +437,20 @@ class Trainer:
             LOG.warning(f"[nemochonk] writing the profile failed (training continues): {e}")
         del prof
         return logs
+
+    def _ep_load(self):
+        """Expert rows each GPU computed since the last log, max / mean over GPUs (1.0 = balanced;
+        the others wait at the all_to_all for the busiest)."""
+        ep = self.model.ep
+        if not ep:
+            return {}
+        n = torch.tensor([float(sum(c.rows_received for c in ep.values()))], device=self.device)
+        for c in ep.values():
+            c.rows_received = 0
+        alln = [torch.zeros_like(n) for _ in range(self.world)]
+        dist.all_gather(alln, n)
+        alln = torch.cat(alln)
+        return {"ep_rows_max_over_mean": round(float(alln.max() / alln.mean().clamp_min(1)), 3)}
 
     def _memory(self):
         if self.device.type != "cuda":

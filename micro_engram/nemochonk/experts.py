@@ -93,19 +93,20 @@ def _chunk_forward(rows_x, slot, within, cap, W1, W2, clamp):
 
 def expert_mlp(x, eid, w, clamp, chunk=8, grad_y=None, tile_rows=TILE_ROWS):
     """Rows x [n, L] for local experts eid [n] (0 .. E_local-1), w = (w1_packed, w1_scale, w2_packed,
-    w2_scale) of the local experts. Returns y [n, L]; with grad_y, returns dL/dx [n, L] instead
+    w2_scale) of the local experts. Returns y [n, L]; with grad_y, returns (dL/dx [n, L], y [n, L])
     (recomputing each group under autograd: the same ops as the forward)."""
     w1p, w1s, w2p, w2s = w
     E = w1p.shape[0]
     n = x.shape[0]
     out = torch.empty_like(x)
     if n == 0:
-        return out
+        return out if grad_y is None else (out, torch.empty_like(x))
     order = torch.argsort(eid, stable=True)
     xs = x[order]
     gs = grad_y[order] if grad_y is not None else None
     counts = torch.bincount(eid, minlength=E).tolist()
     res = torch.empty_like(xs)
+    res_y = torch.empty_like(xs) if grad_y is not None else None
     for experts, cap, rows, slot, within in _tile_groups(counts, chunk, tile_rows, x.device):
         W1 = dequant_mxfp4_fast(w1p[experts], w1s[experts], x.dtype)
         W2 = dequant_mxfp4_fast(w2p[experts], w2s[experts], x.dtype)
@@ -121,19 +122,30 @@ def expert_mlp(x, eid, w, clamp, chunk=8, grad_y=None, tile_rows=TILE_ROWS):
                 gY[slot, within] = gs[rows]
                 (g_rows,) = torch.autograd.grad(Y, rx, gY)
             res[rows] = g_rows
+            res_y[rows] = Y.detach()[slot, within]
         del W1, W2, Y
     out[order] = res
-    return out
+    if grad_y is None:
+        return out
+    y = torch.empty_like(x)
+    y[order] = res_y
+    return out, y
 
 
 class EPContext:
     """This rank's experts of one MoE layer and how to reach the others."""
 
-    def __init__(self, rank, world, n_experts, clamp, chunk=8):
+    def __init__(self, rank, world, n_experts, clamp, chunk=8, combine="fp32"):
         self.rank, self.world, self.clamp, self.chunk = rank, world, clamp, chunk
+        # the owner's partial sums (its experts of a token, weighted) go back in fp32: exactly the plain
+        # model's fp32 combine. bf16 halves that exchange but rounds each rank's share once more.
+        if combine not in ("fp32", "bf16"):
+            raise ValueError(f"expert_combine must be fp32 or bf16, not {combine!r}")
+        self.combine_fp32 = combine == "fp32"
         self.per = -(-n_experts // world)
         self.lo = min(rank * self.per, n_experts)
         self.n_local = max(0, min(self.per, n_experts - self.lo))
+        self.rows_received = 0  # (token, expert) rows this rank computed: load-imbalance stat
 
     @property
     def group(self):
@@ -150,50 +162,77 @@ def _a2a(x, recv, send, group):
 
 
 class _ExpertParallel(torch.autograd.Function):
-    """Rows x [N, L] (one per (token, expert) assignment) with global expert ids [N] -> expert outputs
-    [N, L], computed by the experts' owners. Collective: every rank calls it at the same point."""
+    """out [T, L] = sum_j weights[t, j] * expert_{ids[t, j]}(x[t]), the experts computed by their owners.
+
+    One row per (token, owner rank), not per (token, expert): a token's k experts sit on ~5 of 6
+    ranks, so this halves every exchange. The owner applies the routing weights and sums its
+    experts in fp32 before sending back (fp32 by default: the plain model's exact combine; bf16 with
+    expert_combine: bf16, half the bytes); in the backward it computes the
+    gradient of the input rows and of the routing weights (<g, y_e>). Collective: every rank calls
+    it at the same point."""
 
     @staticmethod
-    def forward(ctx, x, eid, ep, w):
+    def forward(ctx, x, ids, weights, ep, w):
         group = ep.group if ep.world > 1 else None
-        owner = eid // ep.per
-        order = torch.argsort(owner, stable=True)
-        send_t = torch.bincount(owner, minlength=ep.world)
+        T, k = ids.shape
+        owner = ids // ep.per                                                   # [T, k]
+        key = torch.arange(T, device=x.device)[:, None] * ep.world + owner
+        uniq, inv = torch.unique(key.reshape(-1), return_inverse=True)          # (token, owner) pairs
+        P = uniq.numel()
+        pair_tok, pair_owner = uniq // ep.world, uniq % ep.world
+        slot = torch.arange(k, device=x.device).repeat(T)
+        meta = torch.full((P, 2 * k), -1.0, dtype=torch.float32, device=x.device)
+        meta[inv, slot] = (ids - owner * ep.per).reshape(-1).float()           # local expert id per slot
+        meta[inv, k + slot] = weights.reshape(-1).float()                      # its routing weight
+        order = torch.argsort(pair_owner, stable=True)
+        send_t = torch.bincount(pair_owner, minlength=ep.world)
         if group is not None:
             recv_t = torch.empty_like(send_t)
             dist.all_to_all_single(recv_t, send_t, group=group)
         else:
             recv_t = send_t
         send, recv = send_t.tolist(), recv_t.tolist()
-        x_recv = _a2a(x[order], recv, send, group)
-        e_recv = _a2a((eid - owner * ep.per)[order], recv, send, group)
-        y_recv = expert_mlp(x_recv, e_recv, w, ep.clamp, ep.chunk)
-        y_sorted = _a2a(y_recv, send, recv, group)
-        y = torch.empty_like(x)
-        y[order] = y_sorted
-        ctx.ep, ctx.w, ctx.send, ctx.recv = ep, w, send, recv
-        ctx.save_for_backward(x_recv, e_recv, order)
-        return y
+        xr = _a2a(x[pair_tok[order]], recv, send, group)                       # [R, L]
+        mr = _a2a(meta[order], recv, send, group)                              # [R, 2k]
+        ar, aj = (mr[:, :k] >= 0).nonzero(as_tuple=True)                       # assignments on this rank
+        e = mr[ar, aj].long()
+        wa = mr[ar, k + aj]
+        y = expert_mlp(xr[ar], e, w, ep.clamp, ep.chunk)
+        yr = torch.zeros(xr.shape, dtype=torch.float32, device=x.device)
+        yr.index_add_(0, ar, y.float() * wa[:, None])
+        yb = _a2a(yr if ep.combine_fp32 else yr.to(x.dtype), send, recv, group)                           # back, in send order
+        out = torch.zeros(T, x.shape[1], dtype=torch.float32, device=x.device)
+        out.index_add_(0, pair_tok[order], yb.float())
+        ep.rows_received += int(ar.numel())
+        ctx.ep, ctx.w, ctx.send, ctx.recv, ctx.k = ep, w, send, recv, k
+        ctx.save_for_backward(xr, ar, aj, e, wa, order, pair_tok, inv, slot)
+        return out.to(x.dtype)
 
     @staticmethod
-    def backward(ctx, gy):
-        x_recv, e_recv, order = ctx.saved_tensors
-        ep = ctx.ep
+    def backward(ctx, g):
+        xr, ar, aj, e, wa, order, pair_tok, inv, slot = ctx.saved_tensors
+        ep, k = ctx.ep, ctx.k
         group = ep.group if ep.world > 1 else None
-        g_recv = _a2a(gy.to(x_recv.dtype)[order], ctx.recv, ctx.send, group)
-        gx_recv = expert_mlp(x_recv, e_recv, ctx.w, ep.clamp, ep.chunk, grad_y=g_recv)
-        gx_sorted = _a2a(gx_recv, ctx.send, ctx.recv, group)
-        gx = torch.empty_like(gx_sorted)
-        gx[order] = gx_sorted
-        return gx, None, None, None
+        gr = _a2a(g.to(xr.dtype)[pair_tok[order]], ctx.recv, ctx.send, group)  # [R, L]
+        ga = gr[ar]                                                             # dL/d(out row) per assignment
+        gy = (ga.float() * wa[:, None]).to(xr.dtype)                            # dL/dy_e = w_e g
+        gx_a, y = expert_mlp(xr[ar], e, ctx.w, ep.clamp, ep.chunk, grad_y=gy)
+        gxr = torch.zeros(xr.shape, dtype=torch.float32, device=xr.device)
+        gxr.index_add_(0, ar, gx_a.float())
+        gwr = torch.zeros(xr.shape[0], k, dtype=torch.float32, device=xr.device)
+        gwr[ar, aj] = (ga.float() * y.float()).sum(-1)                         # dL/dw_e = <g, y_e>
+        gxb = _a2a(gxr if ep.combine_fp32 else gxr.to(xr.dtype), ctx.send, ctx.recv, group)
+        gwb = _a2a(gwr, ctx.send, ctx.recv, group)
+        T = g.shape[0]
+        gx = torch.zeros(T, xr.shape[1], dtype=torch.float32, device=xr.device)
+        gx.index_add_(0, pair_tok[order], gxb.float())
+        gw_pairs = torch.empty_like(gwb)
+        gw_pairs[order] = gwb                                                   # back to pair order
+        gw = gw_pairs[inv, slot].reshape(T, k)
+        return gx.to(g.dtype), None, gw, None, None
 
 
 def routed_experts_ep(module, x, ids, weights):
     """RoutedExperts.forward with expert parallelism: x [T, L], ids [T, k], weights [T, k] fp32."""
-    T, k = ids.shape
-    tok = torch.arange(T, device=x.device).repeat_interleave(k)
     w = (module.w1_packed, module.w1_scale, module.w2_packed, module.w2_scale)
-    y = _ExpertParallel.apply(x[tok], ids.reshape(-1), module.ep, w)
-    out = torch.zeros(T, x.shape[1], dtype=torch.float32, device=x.device)
-    out = out.index_add(0, tok, y.float() * weights.reshape(-1, 1))
-    return out.to(x.dtype)
+    return _ExpertParallel.apply(x, ids, weights, module.ep, w)

@@ -108,6 +108,16 @@ def worker_shard(rank, world, port, q):
                 dist.all_reduce(g)
                 g /= count
             floor = max(float((g_floor[k] - g_ref[k]).norm() / g_ref[k].norm().clamp_min(1e-12)) for k in g_ref)
+            if not dropout:  # expert_combine: bf16 (half the bytes): runs, stays close (not exact)
+                mod = tiny_model()
+                mod.train()
+                sm = ShardedNemoChonk.from_module(mod, rank, world, torch.device("cpu"), chunk_tokens=16,
+                                                  expert_combine="bf16", expert_chunk=3)
+                total, _ = sm.loss_sum(tokens, pos, labels)
+                (total / count).backward()
+                sm.end_step()
+                out.append(("shard: expert_combine bf16 loss close to the plain model (one extra bf16 rounding)",
+                            float(total), float(loss_ref.detach())))
             for prefetch, ep in ((True, True), (False, True), (True, False)):
                 mod = tiny_model(lora_dropout=dropout)
                 mod.train()
@@ -154,7 +164,10 @@ def test_shard():
         for name, a, b in out:
             if rank:
                 continue
-            if name.startswith("shard: loss"):
+            if name.startswith("shard: expert_combine bf16"):
+                rel = abs(a - b) / max(abs(b), 1e-9)
+                check(name, rel < 5e-3, f"{a:.6f} vs {b:.6f} (rel {rel:.1e})")
+            elif name.startswith("shard: loss"):
                 rel = abs(a - b) / max(abs(b), 1e-9)
                 check(name, rel < 1e-4, f"{a:.6f} vs {b:.6f} (rel {rel:.1e})")
             elif "error / norm" in name:
@@ -194,7 +207,7 @@ def test_experts():
     yr = torch.stack([mxfp4_linear(clamped_relu2(mxfp4_linear(xr[i:i + 1], w1p[e], w1s[e]), 16.0), w2p[e], w2s[e])[0]
                       for i, e in enumerate(eid.tolist())])
     (gref,) = torch.autograd.grad(yr, xr, gy)
-    gx = expert_mlp(x, eid, (w1p, w1s, w2p, w2s), 16.0, 3, grad_y=gy)
+    gx, _ = expert_mlp(x, eid, (w1p, w1s, w2p, w2s), 16.0, 3, grad_y=gy)
     check("experts: grouped backward (recomputed per chunk) == autograd of the reference", max_rel(gx, gref) < 2e-2,
           f"max rel {max_rel(gx, gref):.1e}")
     # a hot expert (most rows on one expert) split into tiles of 4 rows: same result, bounded memory
@@ -208,7 +221,7 @@ def test_experts():
     yh = torch.stack([mxfp4_linear(clamped_relu2(mxfp4_linear(xh[i:i + 1], w1p[e], w1s[e]), 16.0), w2p[e], w2s[e])[0]
                       for i, e in enumerate(hot.tolist())])
     (gref_h,) = torch.autograd.grad(yh, xh, gy)
-    g_h = expert_mlp(x, hot, (w1p, w1s, w2p, w2s), 16.0, 3, grad_y=gy, tile_rows=4)
+    g_h, _ = expert_mlp(x, hot, (w1p, w1s, w2p, w2s), 16.0, 3, grad_y=gy, tile_rows=4)
     check("experts: hot expert backward in 4-row tiles == reference", max_rel(g_h, gref_h) < 2e-2,
           f"max rel {max_rel(g_h, gref_h):.1e}")
     from micro_engram.nemochonk.experts import _tile_groups
@@ -444,6 +457,9 @@ def test_train():
               f"{moved} moved")
         worst = max(max_rel(r0["b"][k], r0["a"][k]) for k in r0["a"])
         check("train: stop at step 4 + resume == 8 steps in one go", worst == 0, f"max rel diff {worst:.1e}")
+        last = json.loads(open(os.path.join(root, "a", "train_log.jsonl")).readlines()[-1])
+        check("train: the log reports the expert load imbalance", "ep_rows_max_over_mean" in last,
+              str(last.get("ep_rows_max_over_mean")))
         prof = sorted(os.listdir(os.path.join(root, "a", "profile")))
         check("train: profile_step writes rank 0's kernel table only (no multi-GB timeline by default)",
               prof == ["rank0_step2.txt"], str(prof))
