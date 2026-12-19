@@ -10,6 +10,24 @@ The first NemoChonk training run (micro_engram.nemochonk.train, sequence_len 819
 jinja `apply_chat_template`, and NemoChonk has neither: its tokenizer is `tekken.json` (Mistral's own
 format) and its chat format is built by the `mistral-common` library, not a template.
 
+## Owner rule: it lives in the GUI
+
+The owner runs DatasetGen from the GUI (`apps/pipeline_gui.py`, `apps/templates/synth.html`), never
+from the command line. Everything below must be reachable from the existing GUI fields, with no
+extra CLI argument to remember:
+- the **training tokenizer field** (`s_train_tokenizer`) accepts the NemoChonk release folder or its
+  `tekken.json`, and the tool **detects** tekken by itself (folder with `tekken.json` and no
+  `tokenizer.json`) and switches to the exact counter below;
+- when tekken is detected, the GUI shows it (e.g. "tekken / mistral-common: exact NemoChonk count,
+  no template") and greys out or refuses the template field (`s_train_template`) instead of silently
+  ignoring it;
+- `reasoning_effort` is picked in the GUI: a dropdown (low / high / max, default **low**) shown for
+  tekken, or the existing template-kwargs field (`s_template_kwargs`) prefilled with
+  `{"reasoning_effort": "low"}`; it must reach the export stage AND the token tools (token-report,
+  trim), like the other fields do (`pipeline_gui.py` ~1095-1100 and ~1229-1236);
+- max length (`s_max_len`, 8192) and min pairs (`s_min_pairs`) as today.
+The CLI flags may keep working the same way, but the GUI is what must work.
+
 ## The fix (no chat template needed)
 
 `left_trim_pairs(conv, tok, max_len, min_pairs, template_kwargs, counter=...)` already takes any
