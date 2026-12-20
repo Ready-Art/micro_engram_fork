@@ -106,15 +106,18 @@ def _nemochonk_blocks(pattern: str):
     return blocks
 
 
-def _nemochonk_target(module_name: str, blocks) -> str:
-    """Trainer module name of a LoRA target (layers.<block>.<path>) -> checkpoint tensor name."""
+def _nemochonk_target(module_name: str, blocks, names) -> str:
+    """Trainer module name of a LoRA target (layers.<block>.<path>) -> checkpoint tensor name, looked up in
+    the base's own index (`names`): the release keeps a mixer and the MoE after it under the MIXER's index
+    (the E index is empty), a dense MLP under its own index with the path nested once more (ffn.ffn.w1)."""
     _, b, rest = module_name.split(".", 2)
     mixer, ffn = blocks[int(b)]
-    if rest.startswith("attention."):
-        return f"layers.{mixer}.{rest}.weight"
-    if rest.startswith("ffn."):  # dense MLP: the checkpoint nests it once more
-        return f"layers.{ffn}.ffn.{rest}.weight"
-    return f"layers.{ffn}.{rest}.weight"  # shared_experts.w1/w2, routed_expert_down_proj / up_proj
+    path = "ffn." + rest if rest.startswith("ffn.") else rest
+    cands = [f"layers.{i}.{path}.weight" for i in (mixer, ffn) if i is not None]
+    for c in cands:
+        if c in names:
+            return c
+    raise KeyError(f"LoRA target {module_name}: none of {cands} is in the base checkpoint")
 
 
 def _fp8_to_bf16(w: torch.Tensor, qscale: torch.Tensor) -> torch.Tensor:
@@ -143,17 +146,23 @@ def merge_nemochonk(base: Path, adapter: Path, out: Path, extra_scale: float = 1
     log.info(f"NemoChonk LoRA: r={r}, alpha={alpha}{' (rsLoRA)' if ac.get('rslora') else ''}, groups "
              f"{', '.join(ac.get('lora_groups', []))}: scale {scale:.6f}")
     blocks = _nemochonk_blocks(params['hybrid_layer_pattern'])
+    idx_file = base / 'consolidated.safetensors.index.json'
+    if idx_file.is_file():
+        wmap = json.load(open(idx_file))['weight_map']
+        shards, names = sorted(set(wmap.values())), set(wmap)
+    else:
+        from safetensors import safe_open as _so
+        shards = sorted(f.name for f in base.glob('consolidated*.safetensors'))
+        names = set()
+        for sh in shards:
+            with _so(str(base / sh), 'pt') as h:
+                names.update(h.keys())
     lora = safetensors.torch.load_file(str(adapter / 'adapter_model.safetensors'))
     targets = {}
     for k in lora:
         if k.endswith('.lora_A'):
             mod = k[:-len('.lora_A')]
-            targets[_nemochonk_target(mod, blocks)] = (lora[k], lora[mod + '.lora_B'])
-    idx_file = base / 'consolidated.safetensors.index.json'
-    if idx_file.is_file():
-        shards = sorted(set(json.load(open(idx_file))['weight_map'].values()))
-    else:
-        shards = sorted(f.name for f in base.glob('consolidated*.safetensors'))
+            targets[_nemochonk_target(mod, blocks, names)] = (lora[k], lora[mod + '.lora_B'])
     weight_map, done, total = {}, set(), 0
     pbar = log.pb(shards).title("NemoChonk shards").manual()
     for shard in pbar:

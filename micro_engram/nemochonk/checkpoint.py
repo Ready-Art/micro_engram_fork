@@ -185,7 +185,10 @@ def module_to_ckpt(model) -> dict[str, torch.Tensor]:
             continue
         _, b, rest = pname.split(".", 2)
         mix, ffn = block2sub[int(b)]
-        sub = mix if rest.startswith(mixer_side) else ffn
+        # the release keeps a mixer and the MoE after it under the MIXER's index (the E index is empty);
+        # only a dense MLP ("-") has its own index
+        moe = cfg.blocks[int(b)].ffn == "moe"
+        sub = mix if moe or rest.startswith(mixer_side) else ffn
         if rest.startswith("experts."):
             w, kind = rest.removeprefix("experts.").split("_")
             suffix = "weight" if kind == "packed" else "weight_scale"

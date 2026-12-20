@@ -307,6 +307,13 @@ def test_real_index(path):
           all(len(v) == cfg.n_experts for v in expert_rows.values()) and len(expert_rows) == 4 * 28)
     qs = [n for n in names if n.endswith("qscale_weight") and not n.startswith("mtp_")]
     check("real index: every qscale has its weight", all(n.replace("qscale_weight", "weight") in names for n in qs))
+    # the saver writes the release's own names (MoE under the mixer's index, dense MLP under its own):
+    # merge outputs and llama.cpp's converter see the same layout as the release
+    from micro_engram.nemochonk.checkpoint import SKIP_PREFIXES
+    saved = set(module_to_ckpt(model))
+    text = {n for n in names if not n.startswith(SKIP_PREFIXES) and not n.endswith(".qscale_weight")}
+    check("real index: the saver's tensor names == the release's (text part)", saved == text,
+          f"only saved {sorted(saved - text)[:3]}, only in release {sorted(text - saved)[:3]}")
     total = sum(p.numel() for p in pdict.values())
     experts = sum(p.numel() for n, p in pdict.items() if "_packed" in n) * 2
     trunk = sum(p.numel() for n, p in pdict.items() if "experts.w" not in n and n not in ("tok_embeddings", "output"))
