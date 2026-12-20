@@ -19,7 +19,10 @@ import torch.distributed as dist
 
 
 class ShardedAdamW:
-    def __init__(self, named_params, rank, world, lr, betas, eps, weight_decay, device):
+    def __init__(self, named_params, rank, world, lr, betas, eps, weight_decay, device, local_named_params=()):
+        """local_named_params: tensors only this rank has and trains (its experts' LoRA under expert
+        parallelism): their gradients are already complete here (the owner computes every row of its
+        experts), so no reduction; their own AdamW; the clipping norm is global over both kinds."""
         self.rank, self.world, self.device = rank, world, device
         self.names = [n for n, _ in named_params]
         self.params = [p for _, p in named_params]
@@ -40,11 +43,19 @@ class ShardedAdamW:
         self.shard = torch.nn.Parameter(self.flat[lo:lo + self.per])   # shares storage with self.flat
         self.opt = torch.optim.AdamW([self.shard], lr=lr, betas=betas, eps=eps, weight_decay=weight_decay,
                                      **({"fused": True} if device.type == "cuda" else {}))
+        self.local_names = [n for n, _ in local_named_params]
+        self.local = [p for _, p in local_named_params]
+        self.local_opt = None
+        if self.local:
+            self.local_opt = torch.optim.AdamW(self.local, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay,
+                                               **({"fused": True} if device.type == "cuda" else {}))
         self.param_groups = self.opt.param_groups
 
     # ------------------------------------------------------------------ step
     def zero_grad(self):
         self.flat_grad.zero_()
+        for p in self.local:
+            p.grad = None
         for p, view in zip(self.params, self._grad_views()):
             if p.grad is None or p.grad.data_ptr() != view.data_ptr():
                 p.grad = view  # something replaced the view: put it back
@@ -74,14 +85,27 @@ class ShardedAdamW:
         else:
             g = self.flat_grad[lo:lo + self.per]
         sq = g.square().sum()
+        local_g = [p.grad for p in self.local if p.grad is not None]
+        if self.local:  # every rank adds its own experts' share (zero if it has none)
+            sq = sq + (sum(t.float().square().sum() for t in local_g) if local_g else torch.zeros((), device=sq.device))
         if self.world > 1:
             dist.all_reduce(sq)
         norm = sq.sqrt()
         if max_norm:
-            g.mul_(torch.clamp(max_norm / (norm + 1e-6), max=1.0))
+            coef = torch.clamp(max_norm / (norm + 1e-6), max=1.0)
+            g.mul_(coef)
+            for t in local_g:
+                t.mul_(coef)
         self.shard.grad = g
         self.opt.step()
         self.shard.grad = None
+        if self.local_opt is not None:
+            for p in self.local:
+                if p.grad is None:
+                    p.grad = torch.zeros_like(p)
+            for gl in self.local_opt.param_groups:  # the scheduler drives self.opt: same LR here
+                gl["lr"] = self.opt.param_groups[0]["lr"]
+            self.local_opt.step()
         if self.world > 1:
             mine = self.flat[lo:lo + self.per].clone()
             dist.all_gather_into_tensor(self.flat, mine)
@@ -108,6 +132,21 @@ class ShardedAdamW:
                "param_groups": [{k: v for k, v in g.items() if k != "params"} for g in self.opt.param_groups]}
         return out
 
+    def local_state_dict(self):
+        """This rank's experts' optimizer state (no collective); saved per rank."""
+        if self.local_opt is None:
+            return None
+        st = self.local_opt.state_dict()
+        return {"names": self.local_names, "shapes": [tuple(p.shape) for p in self.local], "state": st}
+
+    def load_local_state_dict(self, sd):
+        if self.local_opt is None:
+            return
+        if sd["names"] != self.local_names or [tuple(s) for s in sd["shapes"]] != [tuple(p.shape) for p in self.local]:
+            raise ValueError("this rank's expert-LoRA optimizer state does not match (another GPU count or "
+                             "expert_lora_r?)")
+        self.local_opt.load_state_dict(sd["state"])
+
     def load_state_dict(self, sd):
         if sd["names"] != self.names or [tuple(s) for s in sd["shapes"]] != [tuple(p.shape) for p in self.params]:
             raise ValueError("optimizer state does not match this run's LoRA tensors (lora_r / lora_groups changed?)")
@@ -130,4 +169,8 @@ class ShardedAdamW:
 
     def state_bytes(self):
         st = self.opt.state.get(self.shard, {})
-        return sum(t.numel() * t.element_size() for t in st.values() if torch.is_tensor(t))
+        n = sum(t.numel() * t.element_size() for t in st.values() if torch.is_tensor(t))
+        if self.local_opt is not None:
+            n += sum(t.numel() * t.element_size() for s in self.local_opt.state.values() for t in s.values()
+                     if torch.is_tensor(t))
+        return n

@@ -184,6 +184,25 @@ fp32 head ~5.4 s, attention 5.4 s. Done:
   compiled for sm_86 here; `test_nemochonk_train.py gpu` checks it against eager on the GPU.
 Not done: keeping expert pre-activations for the backward (+0.7 GB; only ~1.5 GB free at 22.0 GiB).
 
+## Phase 5a (2026-12-20): LoRA on the routed experts (owner: all linear, experts included)
+
+- `experts` LoRA group: one LoRA per routed expert on w1 and w2 (lora_A1 [E, r, L], lora_B1 [E, H, r], lora_A2
+  [E, r, H], lora_B2 [E, L, r]), own rank / alpha (`expert_lora_r`, `expert_lora_alpha`). Under expert
+  parallelism each GPU holds and trains only its own experts' adapters (gradients complete on the owner: no
+  exchange), own AdamW, the clipping norm global over both kinds; init per (seed, block, expert) so it does
+  not depend on the GPU count. The adapter file holds every expert's LoRA (gathered); each GPU saves its
+  experts' Adam state (`optimizer_experts.rank<r>.pt`: resume on the same GPU count).
+- Grouped compute: LoRA terms inside the tile bmm's, gradients index_added per expert.
+- Merge (`merge_lora.py --expert-rounding nearest|stochastic --seed N`): each expert's W + scale B A goes
+  back to MXFP4 on its ORIGINAL block scales. Measured on random weights: an update of 1% of the weights'
+  size changes 0% of the values with nearest (erased); stochastic keeps it on average, but even the mean of
+  400 draws is 27% off -> compare by eval loss (unmerged vs nearest vs stochastic) before shipping;
+  training through the MXFP4 rounding is the fallback.
+- Owner's sizing: trunk r=64, experts r=16: expert LoRA ~375M params per GPU (~6 GB with grads + Adam) ->
+  activation offloading back on.
+Tests: sharded EP with expert LoRA == plain model (loss 1e-7, trunk grads exact, expert grads 2.6e-3); merged
+experts == reference requant; stop + resume bit-exact incl. expert adapters and their Adam state.
+
 ## Phases still to do
 
 2. Real weights on the 6x3090: load (per-rank, sharded), eval loss on held-out text + greedy generation,

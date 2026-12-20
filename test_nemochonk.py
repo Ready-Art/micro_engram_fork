@@ -231,17 +231,22 @@ def test_model():
     # LoRA: zero-init B leaves the output unchanged; gradients reach only LoRA params
     m2 = copy.deepcopy(m)
     targets = add_lora(m2, GROUPS, r=4, alpha=8)
-    check("lora: every group has targets", all(len(lora_targets(m2, [gname])) > 0 for gname in GROUPS))
+    moe_experts = [blk.experts for blk in m2.layers if blk.spec.ffn == "moe"]
+    check("lora: every group has targets", all(len(lora_targets(m2, [gname])) > 0 for gname in GROUPS if gname != "experts")
+          and moe_experts and all(ex.has_lora() for ex in moe_experts))
     m2.train()
     with torch.no_grad():
         check_close("lora: B = 0 leaves logits unchanged", m2(toks, pos), packed, 1e-6)
     for lin in targets.values():
         torch.nn.init.normal_(lin.lora_B, std=0.02)
+    for ex in moe_experts:
+        torch.nn.init.normal_(ex.lora_B1, std=0.02)
+        torch.nn.init.normal_(ex.lora_B2, std=0.02)
     loss = F.cross_entropy(m2(toks[:-1], pos[:-1]), toks[1:])
     loss.backward()
     trainable = [n for n, p in m2.named_parameters() if p.requires_grad]
-    check("lora: only LoRA params are trainable", all(n.endswith(("lora_A", "lora_B")) for n in trainable)
-          and len(trainable) == 2 * len(targets), f"{len(trainable)} trainable")
+    check("lora: only LoRA params are trainable", all(".lora_" in n for n in trainable)
+          and len(trainable) == 2 * len(targets) + 4 * len(moe_experts), f"{len(trainable)} trainable")
     check("lora: every adapter gets a gradient", all(p.grad is not None and p.grad.abs().sum() > 0
                                                     for n, p in m2.named_parameters() if p.requires_grad))
     grads = {n: p.grad.clone() for n, p in m2.named_parameters() if p.requires_grad}

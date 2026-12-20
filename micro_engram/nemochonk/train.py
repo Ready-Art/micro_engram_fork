@@ -44,6 +44,8 @@ class NemoChonkTrainConfig(BaseModel):
     lora_alpha: float = 32
     lora_dropout: float = 0.0
     peft_use_rslora: bool = False                     # scale alpha / sqrt(r) instead of alpha / r (PEFT's use_rslora)
+    expert_lora_r: Optional[int] = None               # "experts" group: rank of each routed expert's LoRA (default lora_r)
+    expert_lora_alpha: Optional[float] = None         # its alpha (default lora_alpha); same rsLoRA rule
     # --- data
     datasets: List[DatasetConfig]
     sequence_len: int = 4096
@@ -101,6 +103,8 @@ class NemoChonkTrainConfig(BaseModel):
             raise ValueError(f"unknown lora_groups {sorted(bad)}; choose from {GROUPS}")
         if not self.lora_groups:
             raise ValueError("lora_groups is empty: nothing to train")
+        if "experts" in self.lora_groups and not self.expert_parallel:
+            raise ValueError("the experts LoRA group needs expert_parallel: true (each GPU trains its own experts)")
         return self
 
     def get(self, key, default=None):  # train.data reads a few keys this way
@@ -223,7 +227,7 @@ def build_model(cfg, rank, world, device, offload=None):
     with torch.device("meta"):
         module = NemoChonk(mcfg)
         add_lora(module, cfg.lora_groups, r=cfg.lora_r, alpha=cfg.lora_alpha, dropout=cfg.lora_dropout,
-                 rslora=cfg.peft_use_rslora)
+                 rslora=cfg.peft_use_rslora, expert_r=cfg.expert_lora_r, expert_alpha=cfg.expert_lora_alpha)
     materialize_lora(module, cfg.seed)
     return ShardedNemoChonk.from_checkpoint(module, cfg.base_model, rank, world, device,
                                             chunk_tokens=cfg.loss_chunk_tokens, offload=offload,
@@ -236,15 +240,20 @@ def build_model(cfg, rank, world, device, offload=None):
 def adapter_config(cfg):
     return {"format": "micro_engram.nemochonk.lora", "base_model": os.path.abspath(cfg.base_model),
             "lora_groups": list(cfg.lora_groups), "r": cfg.lora_r, "alpha": cfg.lora_alpha,
-            "rslora": cfg.peft_use_rslora, "dropout": cfg.lora_dropout}
+            "rslora": cfg.peft_use_rslora, "dropout": cfg.lora_dropout,
+            "expert_r": (cfg.expert_lora_r or cfg.lora_r) if "experts" in cfg.lora_groups else None,
+            "expert_alpha": (cfg.expert_lora_alpha if cfg.expert_lora_alpha is not None else cfg.lora_alpha)
+            if "experts" in cfg.lora_groups else None}
 
 
-def save_adapter(model, cfg, folder):
+def save_adapter(model, cfg, folder, experts=None):
+    """Rank 0 writes the replicated adapters + `experts` (every expert's LoRA, from full_expert_lora())."""
     from safetensors.torch import save_file
 
     os.makedirs(folder, exist_ok=True)
-    save_file({n: p.detach().float().cpu().contiguous() for n, p in model.lora_named_parameters()},
-              os.path.join(folder, ADAPTER_FILE))
+    sd = {n: p.detach().float().cpu().contiguous() for n, p in model.lora_named_parameters()}
+    sd.update({n: t.float().contiguous() for n, t in (experts or {}).items()})
+    save_file(sd, os.path.join(folder, ADAPTER_FILE))
     with open(os.path.join(folder, ADAPTER_CONFIG), "w") as f:
         json.dump(adapter_config(cfg), f, indent=2)
 
@@ -278,7 +287,8 @@ class Trainer:
         # LoRA replicated (every rank runs every adapter), its AdamW state sharded (ZeRO-1)
         self.zero = ShardedAdamW(self.model.lora_named_parameters(), self.rank, self.world, lr=cfg.learning_rate,
                                  betas=(cfg.adam_beta1, cfg.adam_beta2), eps=cfg.adam_epsilon,
-                                 weight_decay=cfg.weight_decay, device=self.device)
+                                 weight_decay=cfg.weight_decay, device=self.device,
+                                 local_named_params=self.model.local_lora_named_parameters())
         self.opt = self.zero.opt
         self.total_steps = self._count_steps()
         warm = cfg.warmup_steps if cfg.warmup_steps is not None else (
@@ -298,6 +308,12 @@ class Trainer:
               f"LoRA r={cfg.lora_r}{' (rsLoRA)' if cfg.peft_use_rslora else ''} on {', '.join(cfg.lora_groups)}: "
               f"{n_lora / 1e6:.1f}M params (replicated, {2 * n_lora * 4 / 2**30:.2f} GiB with grads), "
               f"AdamW state sharded: {opt_gib:.2f} GiB on this GPU")
+        n_exp = sum(p.numel() for _, p in self.model.local_lora_named_parameters())
+        if n_exp:
+            ex = next(self.model.module.layers[b].experts for b in self.model.ep)
+            _log0(f"[nemochonk] expert LoRA r={ex.lora_r} (scale {ex.lora_scale:.4g}) on every routed expert's "
+                  f"w1/w2: {n_exp / 1e6:.1f}M params on this GPU (its own experts only), "
+                  f"{4 * n_exp * 4 / 2**30:.2f} GiB with grads + AdamW")
         n_blocks = len(self.model.shards)
         per_block = cfg.micro_batch_size * cfg.sequence_len * self.model.cfg.n_streams * self.model.cfg.dim * 2 / 2**30
         if cfg.activation_offloading:
@@ -399,8 +415,9 @@ class Trainer:
             self.pbar.close()
         if not cfg.save_steps or self.global_step % cfg.save_steps:
             self.save_checkpoint()
+        experts = self.model.full_expert_lora()  # collective
         if self.rank == 0:
-            save_adapter(self.model, cfg, cfg.output_dir)
+            save_adapter(self.model, cfg, cfg.output_dir, experts)
             _log0(f"[nemochonk] done: adapter in {cfg.output_dir}; merge it with "
                   f"python merge_lora.py {cfg.base_model} {cfg.output_dir} <out dir>")
             if self.wandb:
@@ -490,10 +507,18 @@ class Trainer:
         cfg = self.cfg
         folder = os.path.join(cfg.output_dir, f"checkpoint-{self.global_step}")
         opt_state = self.zero.state_dict()  # collective: gathers the optimizer slices
+        experts = self.model.full_expert_lora()  # collective: every expert's LoRA from its owner
+        local = self.zero.local_state_dict()
+        if local is not None:  # this rank's experts' Adam state: one file per rank
+            os.makedirs(folder, exist_ok=True)
+            torch.save({**local, "world": self.world, "rank": self.rank},
+                       os.path.join(folder, f"optimizer_experts.rank{self.rank}.pt"))
         if self.rank == 0:  # adapters are replicated, the full optimizer state is gathered: rank 0 writes
-            save_adapter(self.model, cfg, folder)
+            save_adapter(self.model, cfg, folder, experts)
             torch.save({"optimizer": opt_state, "scheduler": self.sched.state_dict(),
                         "rng": torch.get_rng_state()}, os.path.join(folder, OPTIM_FILE))
+        dist.barrier()  # every file is written before trainer_state.json marks the checkpoint complete
+        if self.rank == 0:
             with open(os.path.join(folder, STATE_FILE), "w") as f:
                 json.dump({"global_step": self.global_step, "epoch": self.epoch, "step_in_epoch": self.step_in_epoch,
                            "total_steps": self.total_steps, "trainer": "micro_engram.nemochonk.train"}, f, indent=2)
@@ -520,7 +545,28 @@ class Trainer:
             st = json.load(f)
         if st.get("trainer") != "micro_engram.nemochonk.train":
             raise ValueError(f"{ckpt} was not written by micro_engram.nemochonk.train")
-        load_adapter_into(self.model.lora_named_parameters(), ckpt)
+        from safetensors.torch import load_file
+
+        sd = load_file(os.path.join(ckpt, ADAPTER_FILE))
+        rep = dict(self.model.lora_named_parameters())
+        loc = {n for n, _ in self.model.local_lora_named_parameters()}
+        exp_names = {n for n in sd if ".experts.lora_" in n}
+        if set(sd) - exp_names != set(rep) or exp_names != {n for n in loc}:
+            raise ValueError(f"{ckpt}: the adapter's tensors do not match this run's LoRA targets "
+                             "(lora_groups / lora_r / expert_lora_r changed?)")
+        with torch.no_grad():
+            for n, p in rep.items():
+                p.copy_(sd[n].to(p.dtype))
+        self.model.load_expert_lora(sd)
+        if loc:
+            f = os.path.join(ckpt, f"optimizer_experts.rank{self.rank}.pt")
+            if not os.path.isfile(f):
+                raise FileNotFoundError(f"{f}: this rank's expert optimizer state is missing")
+            lst = torch.load(f, map_location="cpu", weights_only=False)
+            if lst.get("world") != self.world:
+                raise ValueError(f"{ckpt} was saved on {lst.get('world')} GPUs: expert optimizer state is per GPU, "
+                                 f"resume on the same number ({self.world} now)")
+            self.zero.load_local_state_dict(lst)
         blob = torch.load(os.path.join(ckpt, OPTIM_FILE), map_location="cpu", weights_only=False)
         self.zero.load_state_dict(blob["optimizer"])
         self.sched.load_state_dict(blob["scheduler"])

@@ -154,7 +154,7 @@ def load_checkpoint(model, path: str, wanted=None, device="cpu", strict: bool = 
             raise ValueError(f"{pname}: {n} experts loaded, expected {params[pname].shape[0]}")
         loaded.add(pname)
     if strict:
-        missing = [n for n, p in params.items() if not n.endswith(("lora_A", "lora_B"))
+        missing = [n for n, p in params.items() if not ".lora_" in n
                    and n not in loaded and (wanted is None or wanted(n))]
         if missing:
             raise KeyError(f"{len(missing)} parameters missing from the checkpoint, e.g. {missing[:5]}")
@@ -174,7 +174,7 @@ def module_to_ckpt(model) -> dict[str, torch.Tensor]:
         if hasattr(mod, "merged_weight"):
             lin_weights[mname + ".weight"] = mod.merged_weight()
     for pname, p in model.named_parameters():
-        if pname.endswith(("lora_A", "lora_B")):
+        if ".lora_" in pname:
             continue
         t = lin_weights.get(pname, p.detach())
         if pname in ("tok_embeddings", "output"):
@@ -189,6 +189,8 @@ def module_to_ckpt(model) -> dict[str, torch.Tensor]:
         # only a dense MLP ("-") has its own index
         moe = cfg.blocks[int(b)].ffn == "moe"
         sub = mix if moe or rest.startswith(mixer_side) else ffn
+        if rest.startswith("experts.") and kind_has_lora(model, b) and rest.endswith("_packed"):
+            t = merged_experts(model.layers[int(b)].experts, rest.removeprefix("experts.").split("_")[0])
         if rest.startswith("experts."):
             w, kind = rest.removeprefix("experts.").split("_")
             suffix = "weight" if kind == "packed" else "weight_scale"
@@ -200,6 +202,22 @@ def module_to_ckpt(model) -> dict[str, torch.Tensor]:
         rest = _RENAME_BWD.get(rest, rest)
         out[f"layers.{sub}.{rest}"] = t.contiguous()
     return out
+
+
+def kind_has_lora(model, b) -> bool:
+    ex = getattr(model.layers[int(b)], "experts", None)
+    return ex is not None and ex.has_lora()
+
+
+@torch.no_grad()
+def merged_experts(ex, w: str, rounding: str = "nearest", generator=None) -> torch.Tensor:
+    """Packed MXFP4 of every expert's w1 or w2 with its LoRA merged, on the ORIGINAL block scales."""
+    from .quant import dequant_mxfp4, requant_mxfp4
+
+    packed, scale = getattr(ex, f"{w}_packed"), getattr(ex, f"{w}_scale")
+    A, B = (ex.lora_A1, ex.lora_B1) if w == "w1" else (ex.lora_A2, ex.lora_B2)
+    v = dequant_mxfp4(packed, scale, torch.float32) + torch.bmm(B.float(), A.float()) * ex.lora_scale
+    return requant_mxfp4(v, scale, rounding, generator)
 
 
 def save_checkpoint(model, path: str, params: dict, shard_bytes: int = 5 << 30, extra: dict | None = None):

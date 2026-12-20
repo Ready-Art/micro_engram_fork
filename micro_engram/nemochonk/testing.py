@@ -48,7 +48,7 @@ def init_random(model, seed: int = 0, scale: float = 1.0):
         return torch.randn(*shape, generator=g)
 
     for name, p in model.named_parameters():
-        if name.endswith(("lora_A", "lora_B")):
+        if ".lora_" in name:
             continue
         leaf = name.rsplit(".", 1)[-1]
         if "experts.w" in name and name.endswith("_packed"):

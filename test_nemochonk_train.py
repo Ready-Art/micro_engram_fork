@@ -40,16 +40,20 @@ def check(name, ok, detail=""):
     RESULTS.append((name, bool(ok), detail))
 
 
-def tiny_model(seed=0, lora_dropout=0.0):
+def tiny_model(seed=0, lora_dropout=0.0, experts=False):
+    from micro_engram.nemochonk.lora import GROUPS
     cfg = NemoChonkConfig.from_params(tiny_params())
     torch.manual_seed(seed)
     m = init_random(NemoChonk(cfg), seed=seed)
-    add_lora(m, r=4, alpha=8, dropout=lora_dropout)
+    groups = GROUPS if experts else [g for g in GROUPS if g != "experts"]
+    add_lora(m, groups, r=4, alpha=8, dropout=lora_dropout, expert_r=3, expert_alpha=6)
     g = torch.Generator().manual_seed(seed + 1)
     with torch.no_grad():  # non-zero B: A gets gradients too
         for n, p in m.named_parameters():
-            if n.endswith("lora_B"):
+            if n.endswith(("lora_B", "lora_B1", "lora_B2")):
                 p.copy_(torch.randn(p.shape, generator=g) * 0.05)
+            elif n.endswith(("lora_A1", "lora_A2")):
+                p.copy_(torch.randn(p.shape, generator=g) * 0.1)
     return m
 
 
@@ -264,6 +268,66 @@ def test_experts():
 
 
 
+# --------------------------------------------------------------------------- expert LoRA (3 ranks, expert parallel)
+def worker_expert_lora(rank, world, port, q):
+    out = []
+    try:
+        _init(rank, world, port)
+        from micro_engram.nemochonk.shard import ShardedNemoChonk, reference_loss_sum
+
+        tokens, pos, labels = rank_batch(rank)
+        count = torch.tensor(float((labels != -100).sum()))
+        dist.all_reduce(count)
+        ref = tiny_model(experts=True)
+        ref.train()
+        loss_ref = reference_loss_sum(ref, tokens, pos, labels)
+        (loss_ref / count).backward()
+        g_ref = _lora_grads((n, p) for n, p in ref.named_parameters() if p.requires_grad)
+        for t in g_ref.values():
+            dist.all_reduce(t)
+        sm = ShardedNemoChonk.from_module(tiny_model(experts=True), rank, world, torch.device("cpu"),
+                                          chunk_tokens=16, expert_chunk=3)
+        sm.module.train()
+        total, _ = sm.loss_sum(tokens, pos, labels)
+        (total / count).backward()
+        sm.end_step()
+        out.append(("expert LoRA: sharded loss == plain model", abs(float(total) - float(loss_ref)) / float(loss_ref), 1e-4))
+        rep = _lora_grads(sm.lora_named_parameters())
+        for t in rep.values():
+            dist.all_reduce(t)
+        worst = max(float((rep[k] - g_ref[k]).norm() / g_ref[k].norm().clamp_min(1e-12)) for k in rep)
+        out.append(("expert LoRA: trunk adapters' grads == plain model (error / norm)", worst, 5e-2))
+        loc = _lora_grads(sm.local_lora_named_parameters())
+        worst_e, nz = 0.0, 0
+        for k, gl in loc.items():
+            ctx = sm.ep[int(k.split(".")[1])]
+            want = g_ref[k][ctx.lo:ctx.lo + ctx.n_local]
+            nz += int(want.abs().sum() > 0)
+            worst_e = max(worst_e, float((gl - want).norm() / want.norm().clamp_min(1e-12)) if want.abs().sum() > 0
+                          else float(gl.abs().max()))
+        out.append(("expert LoRA: each GPU's experts' grads == the plain model's rows (error / norm)", worst_e, 5e-2))
+        out.append(("expert LoRA: expert adapters get gradients", 0.0 if nz == len(loc) else 1.0, 0.5))
+        full = sm.full_expert_lora()
+        same = all(torch.equal(full[k], dict(ref.named_parameters())[k].detach()) for k in full)
+        out.append(("expert LoRA: gathered expert adapters == the model's", 0.0 if same else 1.0, 0.5))
+        q.put((rank, out, None))
+    except Exception:
+        q.put((rank, out, traceback.format_exc()))
+
+
+def test_expert_lora():
+    res = _spawn(worker_expert_lora, 3, 29780)
+    for rank, out, err in res:
+        if err:
+            check(f"expert LoRA: rank {rank} ran", False, err)
+            continue
+        if rank:
+            continue
+        for name, v, tol in out:
+            check(name, v <= tol, f"{v:.2e} (tol {tol:.0e})")
+
+
+
 # --------------------------------------------------------------------------- load
 def worker_load(rank, world, port, path, q):
     try:
@@ -446,6 +510,7 @@ def worker_train(rank, world, port, root, release, q):
         t.train()
         res["a_log"] = [json.loads(x)["loss"] for x in open(os.path.join(root, "a", "train_log.jsonl"))] if rank == 0 else None
         res["a"] = {n: p.detach().numpy().copy() for n, p in t.model.lora_named_parameters()}
+        res["a"].update({n: v.numpy().copy() for n, v in t.model.full_expert_lora().items()})  # collective
         # b: stop at 4, then a new trainer resumes to 8
         t = Trainer(load_config(train_cfg(root, release, os.path.join(root, "b"), max_steps=4)))
         t.build()
@@ -454,6 +519,7 @@ def worker_train(rank, world, port, root, release, q):
         t.build()
         t.train()
         res["b"] = {n: p.detach().numpy().copy() for n, p in t.model.lora_named_parameters()}
+        res["b"].update({n: v.numpy().copy() for n, v in t.model.full_expert_lora().items()})  # collective
         q.put((rank, res, None))
     except Exception:
         q.put((rank, None, traceback.format_exc()))
@@ -485,9 +551,9 @@ def test_train():
               " -> ".join(f"{x:.3f}" for x in log))
         same_ranks = all(torch.equal(r0["a"][k], r1["a"][k]) for k in r0["a"])
         check("train: LoRA identical on every rank after training", same_ranks)
-        moved = sum(1 for k, v in r0["a"].items() if k.endswith("lora_B") and v.abs().max() > 0)
-        check("train: every lora_B moved", moved == sum(1 for k in r0["a"] if k.endswith("lora_B")),
-              f"{moved} moved")
+        moved = sum(1 for k, v in r0["a"].items() if k.endswith(("lora_B", "lora_B1", "lora_B2")) and v.abs().max() > 0)
+        n_b = sum(1 for k in r0["a"] if k.endswith(("lora_B", "lora_B1", "lora_B2")))
+        check("train: every lora_B moved (trunk and experts)", moved == n_b and n_b > 56, f"{moved} of {n_b} moved")
         worst = max(max_rel(r0["b"][k], r0["a"][k]) for k in r0["a"])
         check("train: stop at step 4 + resume == 8 steps in one go", worst == 0, f"max rel diff {worst:.1e}")
         last = json.loads(open(os.path.join(root, "a", "train_log.jsonl")).readlines()[-1])
@@ -514,7 +580,7 @@ def test_train():
         load_checkpoint(base, release)
         mods = dict(lora_model.named_modules())
         targets = {n for n, m in mods.items() if getattr(m, "lora_A", None) is not None}
-        bad_t, bad_o, changed = [], [], 0
+        bad_t, bad_o, changed, exp_checked = [], [], 0, 0
         for n, p in merged.named_parameters():
             mod = n.rsplit(".", 1)[0]
             if mod in targets and n.endswith(".weight"):
@@ -522,11 +588,19 @@ def test_train():
                 changed += not torch.equal(want, dict(base.named_parameters())[n])
                 if not torch.equal(p, want):
                     bad_t.append(n)
+            elif ".experts.w" in n and n.endswith("_packed") and lora_model.layers[int(n.split(".")[1])].experts.has_lora():
+                from micro_engram.nemochonk.checkpoint import merged_experts
+                ex = lora_model.layers[int(n.split(".")[1])].experts
+                if not torch.equal(p, merged_experts(ex, n.rsplit(".", 1)[1].split("_")[0])):
+                    bad_t.append(n)
+                exp_checked += 1
             elif not torch.equal(p, dict(base.named_parameters())[n]):
                 bad_o.append(n)
         check("merge: every adapted weight == bf16(W + scale * B @ A)", not bad_t and changed == len(targets),
               f"{len(targets)} targets, {changed} changed, wrong: {bad_t[:3]}")
         check("merge: every other tensor == the base's", not bad_o, f"differ: {bad_o[:3]}")
+        check("merge: routed experts with LoRA == MXFP4(W + scale B A) on their block scales (nearest)",
+              exp_checked > 0 and not [n for n in bad_t if ".experts." in n], f"{exp_checked} expert stacks checked")
         # the owner's usual command: merge_lora.py detects the NemoChonk adapter
         import subprocess
 
@@ -841,7 +915,7 @@ def test_zero():
 
 
 def main():
-    which = sys.argv[1:] or ["experts", "exchange", "shard", "load", "zero", "data", "config", "train"]
+    which = sys.argv[1:] or ["experts", "exchange", "shard", "expert_lora", "load", "zero", "data", "config", "train"]
     for w in which:
         globals()[f"test_{w}"]()
     bad = 0

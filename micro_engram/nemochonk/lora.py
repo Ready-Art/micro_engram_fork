@@ -7,9 +7,10 @@ then drop groups one at a time if memory does not fit).
   shared_experts  MoE shared expert w1 w2                      (28 layers)
   dense_mlp       dense MLP w1 w2                              (4 layers)
   latent          MoE routed_expert_down_proj / up_proj        (28 layers)
+  experts         every routed expert's w1 / w2, one LoRA per expert (512 x 28 layers; own rank
+                  expert_lora_r): the owner asked for ALL linear layers, experts included (2026-12-20)
 
-Never adapted: routed experts (frozen MXFP4), router, DSA indexer, norms, wide-residual logits,
-embedding and output head.
+Never adapted: router, DSA indexer, norms, wide-residual logits, embedding and output head.
 """
 import os
 
@@ -20,7 +21,7 @@ from .model import DenseFFN, GDPMixer, Linear, SparseMQA
 ADAPTER_FILE = "adapter_model.safetensors"
 ADAPTER_CONFIG = "adapter_config.json"
 
-GROUPS = ("attn", "gdp", "gdp_gates", "shared_experts", "dense_mlp", "latent")
+GROUPS = ("attn", "gdp", "gdp_gates", "shared_experts", "dense_mlp", "latent", "experts")
 
 
 def lora_targets(model, groups) -> dict[str, Linear]:
@@ -52,15 +53,25 @@ def lora_targets(model, groups) -> dict[str, Linear]:
 
 
 def add_lora(model, groups=GROUPS, r: int = 16, alpha: float = 32, dropout: float = 0.0,
-             rslora: bool = False) -> dict[str, Linear]:
+             rslora: bool = False, expert_r: int | None = None, expert_alpha: float | None = None) -> dict[str, Linear]:
+    """LoRA on the groups' linears (rank r) and, with "experts", on every routed expert (rank expert_r,
+    alpha expert_alpha; default r / alpha). Returns the trunk Linear targets."""
     targets = lora_targets(model, groups)
     for lin in targets.values():
         lin.add_lora(r, alpha, dropout, rslora)
+    if "experts" in set(groups):
+        for block in model.layers:
+            if block.spec.ffn == "moe":
+                block.experts.add_lora(expert_r or r, expert_alpha if expert_alpha is not None else alpha, rslora)
     return targets
 
 
+def is_expert_lora(name: str) -> bool:
+    return ".experts.lora_" in name
+
+
 def lora_state_dict(model) -> dict:
-    return {n: p.detach() for n, p in model.named_parameters() if n.endswith(("lora_A", "lora_B"))}
+    return {n: p.detach() for n, p in model.named_parameters() if ".lora_" in n}
 
 
 def load_adapter_into(named_params, folder):

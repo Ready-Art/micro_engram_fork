@@ -79,23 +79,31 @@ def _tile_groups(counts, chunk, tile_rows, device):
         yield experts, cap, idx[0], idx[1], idx[2]
 
 
-def _chunk_forward(rows_x, slot, within, cap, W1, W2, clamp):
-    from .model import clamped_relu2
+def _chunk_forward(rows_x, slot, within, cap, W1, W2, clamp, lora=None):
+    """lora: (A1 [G, r, L], B1 [G, H, r], A2 [G, r, H], B2 [G, L, r], scale) of the group's tiles' experts."""
+    from .model import clamped_relu2, lora_delta
 
     G = W1.shape[0]
     Xp = rows_x.new_zeros(G, cap, rows_x.shape[1])
     Xp[slot, within] = rows_x
     pre = torch.bmm(Xp, W1.transpose(1, 2))
+    if lora is not None:
+        pre = pre + lora_delta(Xp, lora[0], lora[1], lora[4])
     h = clamped_relu2(pre, clamp)
     del pre
-    return Xp, torch.bmm(h, W2.transpose(1, 2))
+    y = torch.bmm(h, W2.transpose(1, 2))
+    if lora is not None:
+        y = y + lora_delta(h, lora[2], lora[3], lora[4])
+    return Xp, y
 
 
-def expert_mlp(x, eid, w, clamp, chunk=8, grad_y=None, tile_rows=TILE_ROWS):
+def expert_mlp(x, eid, w, clamp, chunk=8, grad_y=None, tile_rows=TILE_ROWS, lora=None):
     """Rows x [n, L] for local experts eid [n] (0 .. E_local-1), w = (w1_packed, w1_scale, w2_packed,
     w2_scale) of the local experts. Returns y [n, L]; with grad_y, returns (dL/dx [n, L], y [n, L])
-    (recomputing each group under autograd: the same ops as the forward)."""
-    w1p, w1s, w2p, w2s = w
+    (recomputing each group under autograd: the same ops as the forward). lora: the local experts'
+    (lora_A1, lora_B1, lora_A2, lora_B2, scale); with grad_y their gradients are ADDED to their .grad
+    (index_add over the tiles' experts: a hot expert's tiles all land on its own row)."""
+    w1p, w1s, w2p, w2s = w[:4]
     E = w1p.shape[0]
     n = x.shape[0]
     out = torch.empty_like(x)
@@ -110,17 +118,30 @@ def expert_mlp(x, eid, w, clamp, chunk=8, grad_y=None, tile_rows=TILE_ROWS):
     for experts, cap, rows, slot, within in _tile_groups(counts, chunk, tile_rows, x.device):
         W1 = dequant_mxfp4_fast(w1p[experts], w1s[experts], x.dtype)
         W2 = dequant_mxfp4_fast(w2p[experts], w2s[experts], x.dtype)
+        lg = None
+        if lora is not None:
+            lg = [t[experts].detach() for t in lora[:4]]
         if grad_y is None:
             with torch.no_grad():
-                _, Y = _chunk_forward(xs[rows], slot, within, cap, W1, W2, clamp)
+                _, Y = _chunk_forward(xs[rows], slot, within, cap, W1, W2, clamp,
+                                      None if lg is None else (*lg, lora[4]))
             res[rows] = Y[slot, within]
         else:
             with torch.enable_grad():
                 rx = xs[rows].detach().requires_grad_(True)
-                _, Y = _chunk_forward(rx, slot, within, cap, W1, W2, clamp)
+                if lg is not None:
+                    lg = [t.requires_grad_(True) for t in lg]
+                _, Y = _chunk_forward(rx, slot, within, cap, W1, W2, clamp,
+                                      None if lg is None else (*lg, lora[4]))
                 gY = torch.zeros_like(Y)
                 gY[slot, within] = gs[rows]
-                (g_rows,) = torch.autograd.grad(Y, rx, gY)
+                grads = torch.autograd.grad(Y, [rx] + (lg or []), gY)
+            g_rows = grads[0]
+            if lg is not None:
+                for p, gp in zip(lora[:4], grads[1:]):
+                    if p.grad is None:
+                        p.grad = torch.zeros_like(p)
+                    p.grad.index_add_(0, experts, gp.to(p.grad.dtype))
             res[rows] = g_rows
             res_y[rows] = Y.detach()[slot, within]
         del W1, W2, Y
@@ -265,7 +286,7 @@ class _ExpertParallel(torch.autograd.Function):
         ar, aj = (mr[:, :k] >= 0).nonzero(as_tuple=True)                       # assignments on this rank
         e = mr[ar, aj].long()
         wa = mr[ar, k + aj]
-        y = expert_mlp(xr[ar], e, w, ep.clamp, ep.chunk)
+        y = expert_mlp(xr[ar], e, w, ep.clamp, ep.chunk, lora=ctx_lora(w))
         yr = torch.zeros(xr.shape, dtype=torch.float32, device=x.device)
         yr.index_add_(0, ar, y.float() * wa[:, None])
         yb = route.back(yr if ep.combine_fp32 else yr.to(x.dtype))                           # back, in send order
@@ -284,7 +305,7 @@ class _ExpertParallel(torch.autograd.Function):
         gr = route.go(g.to(xr.dtype)[pair_tok[order]])                          # [R, L]
         ga = gr[ar]                                                             # dL/d(out row) per assignment
         gy = (ga.float() * wa[:, None]).to(xr.dtype)                            # dL/dy_e = w_e g
-        gx_a, y = expert_mlp(xr[ar], e, ctx.w, ep.clamp, ep.chunk, grad_y=gy)
+        gx_a, y = expert_mlp(xr[ar], e, ctx.w, ep.clamp, ep.chunk, grad_y=gy, lora=ctx_lora(ctx.w))
         gxr = torch.zeros(xr.shape, dtype=torch.float32, device=xr.device)
         gxr.index_add_(0, ar, gx_a.float())
         gwr = torch.zeros(xr.shape[0], k, dtype=torch.float32, device=xr.device)
@@ -300,7 +321,12 @@ class _ExpertParallel(torch.autograd.Function):
         return gx.to(g.dtype), None, gw, None, None
 
 
+def ctx_lora(w):
+    """The local experts' LoRA travels as the 5th item of the weights tuple (None without expert LoRA)."""
+    return w[4] if len(w) > 4 else None
+
+
 def routed_experts_ep(module, x, ids, weights):
     """RoutedExperts.forward with expert parallelism: x [T, L], ids [T, k], weights [T, k] fp32."""
-    w = (module.w1_packed, module.w1_scale, module.w2_packed, module.w2_scale)
+    w = (module.w1_packed, module.w1_scale, module.w2_packed, module.w2_scale, module.lora_tensors())
     return _ExpertParallel.apply(x, ids, weights, module.ep, w)

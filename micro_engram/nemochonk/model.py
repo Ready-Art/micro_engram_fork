@@ -227,8 +227,19 @@ class SparseMQA(nn.Module):
         return self.wo(o[0].transpose(0, 1).reshape(T, self.Hq * self.hd))
 
 
+EXPERT_LORA = ("lora_A1", "lora_B1", "lora_A2", "lora_B2")
+
+
+def lora_delta(x, A, B, scale):
+    """(x A^T) B^T * scale, A/B cast to x's dtype; 2-D (one expert) or batched [G, ...] (a tile group).
+    The same order as Linear.forward's LoRA term."""
+    return torch.matmul(torch.matmul(x, A.to(x.dtype).transpose(-1, -2)), B.to(x.dtype).transpose(-1, -2)) * scale
+
+
 class RoutedExperts(nn.Module):
-    """512 frozen MXFP4 experts in the latent space (768 -> 4096 -> 768, clamped ReLU^2)."""
+    """512 frozen MXFP4 experts in the latent space (768 -> 4096 -> 768, clamped ReLU^2), optionally with
+    one LoRA per expert on w1 and w2 (lora_A1 [E, r, L], lora_B1 [E, H, r], lora_A2 [E, r, H],
+    lora_B2 [E, L, r], fp32)."""
 
     def __init__(self, cfg: NemoChonkConfig):
         super().__init__()
@@ -239,6 +250,30 @@ class RoutedExperts(nn.Module):
         self.w2_scale = _frozen(E, L, Hx // 32, dtype=torch.uint8)
         self.clamp = cfg.clamp
         self.ep = None  # experts.EPContext when sharded for training: this module then holds only its experts
+        self.lora_A1 = self.lora_B1 = self.lora_A2 = self.lora_B2 = None
+        self.lora_scale = 0.0
+        self.lora_r = 0
+
+    def add_lora(self, r: int, alpha: float, rslora: bool = False):
+        E, Hx, L2 = self.w1_packed.shape
+        L = L2 * 2
+        dev = self.w1_packed.device
+        self.lora_r = r
+        self.lora_scale = alpha / math.sqrt(r) if rslora else alpha / r
+        self.lora_A1 = nn.Parameter(torch.empty(E, r, L, device=dev))
+        self.lora_B1 = nn.Parameter(torch.zeros(E, Hx, r, device=dev))
+        self.lora_A2 = nn.Parameter(torch.empty(E, r, Hx, device=dev))
+        self.lora_B2 = nn.Parameter(torch.zeros(E, L, r, device=dev))
+        if dev.type != "meta":
+            with torch.no_grad():  # kaiming_uniform_(a=sqrt(5)) per expert: bound 1 / sqrt(fan_in)
+                self.lora_A1.uniform_(-L ** -0.5, L ** -0.5)
+                self.lora_A2.uniform_(-Hx ** -0.5, Hx ** -0.5)
+
+    def has_lora(self):
+        return self.lora_A1 is not None
+
+    def lora_tensors(self):
+        return (self.lora_A1, self.lora_B1, self.lora_A2, self.lora_B2, self.lora_scale) if self.has_lora() else None
 
     def forward(self, x, ids, weights):
         """x [T, L], ids [T, k], weights [T, k] fp32 -> [T, L]."""
@@ -258,8 +293,14 @@ class RoutedExperts(nn.Module):
             sel = order[start:start + n]
             start += n
             tok = sel // k
-            h = clamped_relu2(mxfp4_linear(x[tok], self.w1_packed[e], self.w1_scale[e]), self.clamp)
+            xe = x[tok]
+            pre = mxfp4_linear(xe, self.w1_packed[e], self.w1_scale[e])
+            if self.has_lora():
+                pre = pre + lora_delta(xe, self.lora_A1[e], self.lora_B1[e], self.lora_scale)
+            h = clamped_relu2(pre, self.clamp)
             y = mxfp4_linear(h, self.w2_packed[e], self.w2_scale[e])
+            if self.has_lora():
+                y = y + lora_delta(h, self.lora_A2[e], self.lora_B2[e], self.lora_scale)
             out = out.index_add(0, tok, y.float() * wflat[sel, None])
         return out.to(x.dtype)
 

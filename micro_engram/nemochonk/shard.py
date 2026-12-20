@@ -334,6 +334,32 @@ class ShardedNemoChonk:
                 local[leaf].to(self.device).clone()
             setattr(ex, leaf, torch.nn.Parameter(t, requires_grad=False))
         ex.ep = self.ep[b]
+        if ex.has_lora():
+            self._install_expert_lora(b, ex, local)
+
+    def _install_expert_lora(self, b, ex, local):
+        """This rank's experts' LoRA (rows lo .. lo + n_local), trained here only. From a real module: its
+        rows. From `meta`: A drawn per (seed, block, expert) -- the same values whatever the GPU count --
+        B zeros."""
+        from ..nemochonk.model import EXPERT_LORA
+
+        ctx = self.ep[b]
+        lo, n = ctx.lo, ctx.n_local
+        full = {leaf: getattr(ex, leaf) for leaf in EXPERT_LORA}
+        if not full["lora_A1"].is_meta:
+            new = {leaf: full[leaf].data[lo:lo + n].to(self.device).clone() for leaf in EXPERT_LORA}
+        else:
+            seed = getattr(ex, "lora_seed", 0)
+            new = {leaf: torch.zeros((n,) + tuple(full[leaf].shape[1:]), dtype=torch.float32, device=self.device)
+                   for leaf in EXPERT_LORA}
+            for i in range(n):
+                g = torch.Generator().manual_seed(seed * 1_000_003 + b * 1009 + lo + i)
+                for leaf in ("lora_A1", "lora_A2"):
+                    r, fan_in = full[leaf].shape[1:]
+                    a = (torch.rand(r, fan_in, generator=g) * 2 - 1) * fan_in ** -0.5
+                    new[leaf][i].copy_(a)
+        for leaf, t in new.items():
+            setattr(ex, leaf, torch.nn.Parameter(t))
 
     def expert_bytes(self):
         return sum(getattr(self.module.layers[b].experts, leaf).numel()
@@ -360,7 +386,36 @@ class ShardedNemoChonk:
 
     # ---------------------------------------------------------------- params
     def lora_named_parameters(self):
-        return [(n, p) for n, p in self.module.named_parameters() if p.requires_grad]
+        """The replicated adapters (every rank runs them: gradients summed over ranks)."""
+        return [(n, p) for n, p in self.module.named_parameters() if p.requires_grad and ".experts.lora_" not in n]
+
+    def local_lora_named_parameters(self):
+        """This rank's experts' LoRA (expert parallelism: trained by their owner only)."""
+        return [(n, p) for n, p in self.module.named_parameters() if p.requires_grad and ".experts.lora_" in n]
+
+    @torch.no_grad()
+    def full_expert_lora(self):
+        """Every expert's LoRA, gathered from the owners (collective: every rank calls it), on the CPU."""
+        out = {}
+        for n, p in self.local_lora_named_parameters():
+            b = int(n.split(".")[1])
+            ctx = self.ep[b]
+            pad = p.new_zeros((ctx.per,) + tuple(p.shape[1:]))
+            pad[:p.shape[0]] = p
+            if self.world > 1:
+                full = p.new_empty((ctx.per * self.world,) + tuple(p.shape[1:]))
+                dist.all_gather_into_tensor(full, pad)
+            else:
+                full = pad
+            out[n] = full[:self.cfg.n_experts].cpu()
+        return out
+
+    @torch.no_grad()
+    def load_expert_lora(self, full):
+        """This rank's rows of full expert-LoRA tensors (resume)."""
+        for n, p in self.local_lora_named_parameters():
+            ctx = self.ep[int(n.split(".")[1])]
+            p.copy_(full[n][ctx.lo:ctx.lo + ctx.n_local].to(p.dtype))
 
     def lora_parameters(self):
         return [p for _, p in self.lora_named_parameters()]
@@ -450,6 +505,9 @@ def materialize_lora(module, seed: int):
         a = (torch.rand(r, n_in, generator=g) * 2 - 1) * bound
         mod.lora_A = torch.nn.Parameter(a)
         mod.lora_B = torch.nn.Parameter(torch.zeros(mod.lora_B.shape))
+    for mod in module.modules():  # routed experts' LoRA: drawn per expert when sharded (_install_expert_lora)
+        if getattr(mod, "lora_A1", None) is not None:
+            mod.lora_seed = seed
     return module
 
 

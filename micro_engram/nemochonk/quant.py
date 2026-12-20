@@ -89,3 +89,35 @@ class FrozenMXFP4Linear(torch.autograd.Function):
 
 def mxfp4_linear(x, packed, scale):
     return FrozenMXFP4Linear.apply(x, packed, scale)
+
+
+E2M1_MAG = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def requant_mxfp4(values: torch.Tensor, scale: torch.Tensor, rounding: str = "nearest", generator=None):
+    """Float values [..., rows, cols] back to packed MXFP4 with the GIVEN E8M0 block scales [..., rows, cols/32]
+    (the expert's original scales: a weight whose LoRA update is zero comes back as its original value).
+    rounding: "nearest" (ties to the even code, as OCP MX) or "stochastic" (up with probability
+    (|v| - lo) / (hi - lo): unbiased). Magnitudes beyond 6 x scale clamp to 6."""
+    *lead, rows, cols = values.shape
+    s = e8m0_to_float(scale).unsqueeze(-1)
+    v = values.float().reshape(*lead, rows, cols // 32, 32) / s
+    mag = torch.tensor(E2M1_MAG, dtype=torch.float32, device=v.device)
+    a = v.abs().clamp(max=6.0)
+    lo = (torch.searchsorted(mag, a.contiguous(), right=True) - 1).clamp(0, 7)
+    hi = (lo + 1).clamp(max=7)
+    m_lo, m_hi = mag[lo], mag[hi]
+    if rounding == "nearest":
+        d_lo, d_hi = a - m_lo, m_hi - a
+        up = (d_hi < d_lo) | ((d_hi == d_lo) & (hi % 2 == 0) & (hi != lo))
+    elif rounding == "stochastic":
+        span = (m_hi - m_lo).clamp_min(1e-30)
+        p = torch.where(hi == lo, torch.zeros_like(a), (a - m_lo) / span)
+        u = torch.rand(a.shape, generator=generator, device=a.device) if generator is not None else torch.rand_like(a)
+        up = u < p
+    else:
+        raise ValueError(f"rounding must be nearest or stochastic, not {rounding!r}")
+    code = torch.where(up, hi, lo)
+    code = code | ((v < 0).to(code.dtype) << 3)
+    code = code.reshape(*lead, rows, cols).to(torch.uint8)
+    return (code[..., 0::2] | (code[..., 1::2] << 4)).contiguous()

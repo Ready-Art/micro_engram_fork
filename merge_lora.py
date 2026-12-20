@@ -69,6 +69,11 @@ parser.add_argument('--base-params', default=None,
                          'the LoRA by the micro_engram Axolotl plugin: embeddings, value_res_lambda). '
                          'Default: looked up in lora_path.')
 parser.add_argument('--no-base-params', action='store_true', help='Ignore trained base params even if present.')
+parser.add_argument('--expert-rounding', choices=('nearest', 'stochastic'), default='nearest',
+                    help='NemoChonk expert LoRA: how W + BA goes back to MXFP4 (original block scales kept). '
+                         'nearest erases updates smaller than half a grid step; stochastic keeps them on average '
+                         '(noisy). Compare by eval loss.')
+parser.add_argument('--seed', type=int, default=0, help='Seed of --expert-rounding stochastic.')
 args = parser.parse_args()
 
 log.info("Resolving paths...")
@@ -120,6 +125,36 @@ def _nemochonk_target(module_name: str, blocks, names) -> str:
     raise KeyError(f"LoRA target {module_name}: none of {cands} is in the base checkpoint")
 
 
+_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+
+
+def _mxfp4_values(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """packed uint8 [rows, cols/2] + E8M0 scale [rows, cols/32] -> fp32 [rows, cols]."""
+    rows, half = packed.shape
+    codes = torch.stack((packed & 0x0F, packed >> 4), dim=-1).reshape(rows, half * 2 // 32, 32)
+    s = (scale.to(torch.int32) << 23).view(torch.float32)
+    return (torch.tensor(_E2M1)[codes.long()] * s.unsqueeze(-1)).reshape(rows, half * 2)
+
+
+def _mxfp4_requant(values: torch.Tensor, scale: torch.Tensor, rounding: str, generator) -> torch.Tensor:
+    """fp32 [rows, cols] -> packed MXFP4 on the GIVEN block scales; nearest = ties to the even code."""
+    rows, cols = values.shape
+    s = (scale.to(torch.int32) << 23).view(torch.float32).unsqueeze(-1)
+    v = values.reshape(rows, cols // 32, 32) / s
+    mag = torch.tensor(_E2M1[:8])
+    a = v.abs().clamp(max=6.0)
+    lo = (torch.searchsorted(mag, a.contiguous(), right=True) - 1).clamp(0, 7)
+    hi = (lo + 1).clamp(max=7)
+    if rounding == 'nearest':
+        d_lo, d_hi = a - mag[lo], mag[hi] - a
+        up = (d_hi < d_lo) | ((d_hi == d_lo) & (hi % 2 == 0) & (hi != lo))
+    else:
+        p = torch.where(hi == lo, torch.zeros_like(a), (a - mag[lo]) / (mag[hi] - mag[lo]).clamp_min(1e-30))
+        up = torch.rand(a.shape, generator=generator) < p
+    code = (torch.where(up, hi, lo) | ((v < 0).long() << 3)).reshape(rows, cols).to(torch.uint8)
+    return (code[:, 0::2] | (code[:, 1::2] << 4)).contiguous()
+
+
 def _fp8_to_bf16(w: torch.Tensor, qscale: torch.Tensor) -> torch.Tensor:
     """fp8 weight + its block scale (E8M0 uint8 or fp32) -> bf16 (exact: MXFP8)."""
     s = (qscale.to(torch.int32) << 23).view(torch.float32) if qscale.dtype == torch.uint8 else qscale.float()
@@ -130,7 +165,8 @@ def _fp8_to_bf16(w: torch.Tensor, qscale: torch.Tensor) -> torch.Tensor:
     return (w.float().view(m, bm, n, bn) * s.view(m, 1, n, 1)).reshape(w.shape).to(torch.bfloat16)
 
 
-def merge_nemochonk(base: Path, adapter: Path, out: Path, extra_scale: float = 1.0):
+def merge_nemochonk(base: Path, adapter: Path, out: Path, extra_scale: float = 1.0, expert_rounding: str = 'nearest',
+                    seed: int = 0):
     """Stream the Mistral-format base shard by shard: each LoRA target becomes
     bf16(W + scale * B @ A) (fp8 weights dequantized first, exactly), every other fp8 weight is
     dequantized to bf16 (the output has no qscale tensors and no `quantization` block), everything
@@ -163,6 +199,24 @@ def merge_nemochonk(base: Path, adapter: Path, out: Path, extra_scale: float = 1
         if k.endswith('.lora_A'):
             mod = k[:-len('.lora_A')]
             targets[_nemochonk_target(mod, blocks, names)] = (lora[k], lora[mod + '.lora_B'])
+    # routed experts' LoRA: layers.<block>.experts.lora_A1 [E, r, L] ... -> per-expert checkpoint tensors
+    expert_lora, expert_scale = {}, 0.0
+    if any('.experts.lora_' in k for k in lora):
+        er, ea = ac['expert_r'], ac['expert_alpha']
+        expert_scale = (ea / math.sqrt(er) if ac.get('rslora') else ea / er) * extra_scale
+        log.info(f"NemoChonk expert LoRA: r={er}, alpha={ea}: scale {expert_scale:.6f}; rounding back to MXFP4: "
+                 f"{expert_rounding} (original block scales)")
+        for k in lora:
+            if k.endswith('.experts.lora_A1'):
+                b = int(k.split('.')[1])
+                mixer, ffn = blocks[b]
+                sub = next((i for i in (mixer, ffn) if i is not None and f"layers.{i}.experts.0.w1.weight" in names), None)
+                if sub is None:
+                    raise KeyError(f"{k}: no experts of block {b} in the base checkpoint")
+                pre = k[:-len('lora_A1')]
+                expert_lora[sub] = (lora[pre + 'lora_A1'], lora[pre + 'lora_B1'], lora[pre + 'lora_A2'], lora[pre + 'lora_B2'])
+    gen = torch.Generator().manual_seed(seed)
+    exp_done, exp_vals, exp_changed = 0, 0, 0
     weight_map, done, total = {}, set(), 0
     pbar = log.pb(shards).title("NemoChonk shards").manual()
     for shard in pbar:
@@ -182,6 +236,18 @@ def merge_nemochonk(base: Path, adapter: Path, out: Path, extra_scale: float = 1
                     A, B = targets[name]
                     t = (t.float() + (B.float() @ A.float()) * scale).to(torch.bfloat16)
                     done.add(name)
+                parts = name.split('.')
+                if (expert_lora and len(parts) == 6 and parts[2] == 'experts' and parts[5] == 'weight'
+                        and int(parts[1]) in expert_lora):
+                    e, w = int(parts[3]), parts[4]
+                    A1, B1, A2, B2 = expert_lora[int(parts[1])]
+                    A, B = (A1[e], B1[e]) if w == 'w1' else (A2[e], B2[e])
+                    sc = h.get_tensor(name + '_scale')
+                    old = _mxfp4_values(t, sc)
+                    t = _mxfp4_requant(old + (B.float() @ A.float()) * expert_scale, sc, expert_rounding, gen)
+                    exp_done += 1
+                    exp_vals += old.numel()
+                    exp_changed += int((_mxfp4_values(t, sc) != old).sum())
                 outd[name] = t.contiguous()
         safetensors.torch.save_file(outd, str(out / shard), metadata={'format': 'pt'})
         for name, t in outd.items():
@@ -200,6 +266,12 @@ def merge_nemochonk(base: Path, adapter: Path, out: Path, extra_scale: float = 1
         if f.is_file() and not f.name.endswith('.safetensors') and f.name not in (
                 'params.json', 'consolidated.safetensors.index.json'):
             shutil.copy2(f, out / f.name)
+    if expert_lora:
+        want = sum(A1.shape[0] for A1, *_ in expert_lora.values()) * 2
+        if exp_done != want:
+            raise KeyError(f"expert LoRA: {exp_done} expert tensors merged, expected {want}")
+        log.info(f"NemoChonk experts: {exp_done} expert matrices merged; {100 * exp_changed / max(1, exp_vals):.3f}% of "
+                 f"their values changed after rounding to MXFP4 ({expert_rounding})")
     log.info(f"NemoChonk: {len(done)} LoRA targets merged, {len(weight_map)} tensors written")
 
 
@@ -209,7 +281,7 @@ if _is_nemochonk_adapter(lora_path):
     if args.base_params or args.no_base_params:
         log.info("NemoChonk adapter: --base-params / --no-base-params do not apply (only LoRA trains)")
     log.info(f"NemoChonk adapter ({lora_path}): merging into the Mistral-format base {input_path}")
-    merge_nemochonk(input_path, lora_path, output_path, args.scale)
+    merge_nemochonk(input_path, lora_path, output_path, args.scale, args.expert_rounding, args.seed)
     log.info(f"Done: {output_path} (Mistral format: convert with llama.cpp's convert_hf_to_gguf.py)")
     raise SystemExit(0)
 
