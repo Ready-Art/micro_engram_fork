@@ -46,6 +46,7 @@ class NemoChonkTrainConfig(BaseModel):
     peft_use_rslora: bool = False                     # scale alpha / sqrt(r) instead of alpha / r (PEFT's use_rslora)
     expert_lora_r: Optional[int] = None               # "experts" group: rank of each routed expert's LoRA (default lora_r)
     expert_lora_alpha: Optional[float] = None         # its alpha (default lora_alpha); same rsLoRA rule
+    expert_adam_bf16: bool = False                    # expert adapters' Adam moments stored bf16 (stochastic rounding): -1.5 GB/GPU at r=16
     # --- data
     datasets: List[DatasetConfig]
     sequence_len: int = 4096
@@ -288,7 +289,8 @@ class Trainer:
         self.zero = ShardedAdamW(self.model.lora_named_parameters(), self.rank, self.world, lr=cfg.learning_rate,
                                  betas=(cfg.adam_beta1, cfg.adam_beta2), eps=cfg.adam_epsilon,
                                  weight_decay=cfg.weight_decay, device=self.device,
-                                 local_named_params=self.model.local_lora_named_parameters())
+                                 local_named_params=self.model.local_lora_named_parameters(),
+                                 local_bf16_state=cfg.expert_adam_bf16)
         self.opt = self.zero.opt
         self.total_steps = self._count_steps()
         warm = cfg.warmup_steps if cfg.warmup_steps is not None else (

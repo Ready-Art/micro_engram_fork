@@ -14,12 +14,15 @@ Same math as a replicated AdamW on the summed gradient, element for element (Ada
 per-element, weight decay included). Checkpoints hold the FULL state (gathered), so a run
 can resume on another number of GPUs.
 """
+import math
+
 import torch
 import torch.distributed as dist
 
 
 class ShardedAdamW:
-    def __init__(self, named_params, rank, world, lr, betas, eps, weight_decay, device, local_named_params=()):
+    def __init__(self, named_params, rank, world, lr, betas, eps, weight_decay, device, local_named_params=(),
+                 local_bf16_state=False):
         """local_named_params: tensors only this rank has and trains (its experts' LoRA under expert
         parallelism): their gradients are already complete here (the owner computes every row of its
         experts), so no reduction; their own AdamW; the clipping norm is global over both kinds."""
@@ -46,7 +49,10 @@ class ShardedAdamW:
         self.local_names = [n for n, _ in local_named_params]
         self.local = [p for _, p in local_named_params]
         self.local_opt = None
-        if self.local:
+        if self.local and local_bf16_state:
+            self.local_opt = AdamWBf16State(self.local, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay,
+                                            seed=1000 + rank)
+        elif self.local:
             self.local_opt = torch.optim.AdamW(self.local, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay,
                                                **({"fused": True} if device.type == "cuda" else {}))
         self.param_groups = self.opt.param_groups
@@ -137,7 +143,10 @@ class ShardedAdamW:
         if self.local_opt is None:
             return None
         st = self.local_opt.state_dict()
-        return {"names": self.local_names, "shapes": [tuple(p.shape) for p in self.local], "state": st}
+        out = {"names": self.local_names, "shapes": [tuple(p.shape) for p in self.local], "state": st}
+        if isinstance(self.local_opt, AdamWBf16State):  # its stochastic rounding: resume draws the same bits
+            out["sr_gen"] = {str(d): g.get_state() for d, g in self.local_opt._gen.items()}
+        return out
 
     def load_local_state_dict(self, sd):
         if self.local_opt is None:
@@ -146,6 +155,9 @@ class ShardedAdamW:
             raise ValueError("this rank's expert-LoRA optimizer state does not match (another GPU count or "
                              "expert_lora_r?)")
         self.local_opt.load_state_dict(sd["state"])
+        if isinstance(self.local_opt, AdamWBf16State):
+            for d, st in sd.get("sr_gen", {}).items():
+                self.local_opt._generator(torch.device(d)).set_state(st)
 
     def load_state_dict(self, sd):
         if sd["names"] != self.names or [tuple(s) for s in sd["shapes"]] != [tuple(p.shape) for p in self.params]:
@@ -174,3 +186,60 @@ class ShardedAdamW:
             n += sum(t.numel() * t.element_size() for s in self.local_opt.state.values() for t in s.values()
                      if torch.is_tensor(t))
         return n
+
+
+def bf16_stochastic(x: torch.Tensor, generator=None) -> torch.Tensor:
+    """fp32 -> bf16 with stochastic rounding: random bits added below bf16's last bit, then truncated
+    (unbiased: tiny updates survive on average instead of being rounded away)."""
+    xi = x.float().contiguous().view(torch.int32)
+    noise = torch.randint(0, 1 << 16, xi.shape, dtype=torch.int32, device=x.device, generator=generator)
+    return ((xi + noise) & -65536).view(torch.float32).to(torch.bfloat16)
+
+
+class AdamWBf16State(torch.optim.Optimizer):
+    """AdamW whose two moments are STORED in bf16 (half the memory), computed in fp32, written back with
+    stochastic rounding: with beta2 = 0.999 the second moment moves 0.1% per step, under bf16's 0.4%
+    step, so round-to-nearest would freeze it. Parameters and gradients stay fp32."""
+
+    def __init__(self, params, lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0, seed=0):
+        super().__init__(params, dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay))
+        self._seed = seed
+        self._gen = {}
+
+    def _generator(self, device):
+        if device not in self._gen:
+            self._gen[device] = torch.Generator(device=device).manual_seed(self._seed)
+        return self._gen[device]
+
+    @torch.no_grad()
+    def step(self):
+        for group in self.param_groups:
+            b1, b2 = group["betas"]
+            lr, eps, wd = group["lr"], group["eps"], group["weight_decay"]
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                st = self.state[p]
+                if not st:
+                    st["step"] = torch.zeros((), dtype=torch.float32)
+                    st["exp_avg"] = torch.zeros_like(p, dtype=torch.bfloat16)
+                    st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.bfloat16)
+                st["step"] += 1
+                t = float(st["step"])
+                g = p.grad.float()
+                m = st["exp_avg"].float().mul_(b1).add_(g, alpha=1 - b1)
+                v = st["exp_avg_sq"].float().mul_(b2).addcmul_(g, g, value=1 - b2)
+                if wd:
+                    p.mul_(1 - lr * wd)
+                denom = (v.sqrt() / math.sqrt(1 - b2 ** t)).add_(eps)
+                p.addcdiv_(m, denom, value=-lr / (1 - b1 ** t))
+                gen = self._generator(p.device)
+                st["exp_avg"] = bf16_stochastic(m, gen)
+                st["exp_avg_sq"] = bf16_stochastic(v, gen)
+
+    def load_state_dict(self, state_dict):
+        super().load_state_dict(state_dict)  # casts the moments to the params' fp32: back to bf16
+        for st in self.state.values():
+            for k in ("exp_avg", "exp_avg_sq"):
+                if k in st:
+                    st[k] = st[k].to(torch.bfloat16)

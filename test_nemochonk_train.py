@@ -511,15 +511,22 @@ def worker_train(rank, world, port, root, release, q):
         res["a_log"] = [json.loads(x)["loss"] for x in open(os.path.join(root, "a", "train_log.jsonl"))] if rank == 0 else None
         res["a"] = {n: p.detach().numpy().copy() for n, p in t.model.lora_named_parameters()}
         res["a"].update({n: v.numpy().copy() for n, v in t.model.full_expert_lora().items()})  # collective
-        # b: stop at 4, then a new trainer resumes to 8
-        t = Trainer(load_config(train_cfg(root, release, os.path.join(root, "b"), max_steps=4)))
+        # b: stop at 4, then a new trainer resumes to 8 (bf16 expert Adam state: its stochastic rounding
+        # must replay exactly) -- compared with c: the same 8 steps in one go
+        t = Trainer(load_config(train_cfg(root, release, os.path.join(root, "b"), max_steps=4, expert_adam_bf16=True)))
         t.build()
         t.train()
-        t = Trainer(load_config(train_cfg(root, release, os.path.join(root, "b"))))
+        t = Trainer(load_config(train_cfg(root, release, os.path.join(root, "b"), expert_adam_bf16=True)))
         t.build()
         t.train()
         res["b"] = {n: p.detach().numpy().copy() for n, p in t.model.lora_named_parameters()}
         res["b"].update({n: v.numpy().copy() for n, v in t.model.full_expert_lora().items()})  # collective
+        t = Trainer(load_config(train_cfg(root, release, os.path.join(root, "c"), expert_adam_bf16=True)))
+        t.build()
+        t.train()
+        res["c_log"] = [json.loads(x)["loss"] for x in open(os.path.join(root, "c", "train_log.jsonl"))] if rank == 0 else None
+        res["c"] = {n: p.detach().numpy().copy() for n, p in t.model.lora_named_parameters()}
+        res["c"].update({n: v.numpy().copy() for n, v in t.model.full_expert_lora().items()})
         q.put((rank, res, None))
     except Exception:
         q.put((rank, None, traceback.format_exc()))
@@ -544,7 +551,7 @@ def test_train():
             return
         r0, r1 = res[0][1], res[1][1]
         for r in (r0, r1):
-            for k in ("a", "b"):
+            for k in ("a", "b", "c"):
                 r[k] = {n: torch.from_numpy(v) for n, v in r[k].items()}
         log = r0["a_log"]
         check("train: loss goes down on a repeated chat (>= 2 nats in 8 steps)", log[-1] < log[0] - 2.0,
@@ -554,8 +561,13 @@ def test_train():
         moved = sum(1 for k, v in r0["a"].items() if k.endswith(("lora_B", "lora_B1", "lora_B2")) and v.abs().max() > 0)
         n_b = sum(1 for k in r0["a"] if k.endswith(("lora_B", "lora_B1", "lora_B2")))
         check("train: every lora_B moved (trunk and experts)", moved == n_b and n_b > 56, f"{moved} of {n_b} moved")
-        worst = max(max_rel(r0["b"][k], r0["a"][k]) for k in r0["a"])
-        check("train: stop at step 4 + resume == 8 steps in one go", worst == 0, f"max rel diff {worst:.1e}")
+        worst = max(max_rel(r0["b"][k], r0["c"][k]) for k in r0["c"])
+        check("train: stop at step 4 + resume == 8 steps in one go (bf16 expert Adam, stochastic rounding)",
+              worst == 0, f"max rel diff {worst:.1e}")
+        la, lc = r0["a_log"], r0["c_log"]
+        worst_l = max(abs(x - y) / x for x, y in zip(la, lc))
+        check("train: bf16 expert Adam state: the same loss curve as fp32 (8 steps, within 1%)", worst_l < 0.01,
+              f"worst step {worst_l:.2%}; fp32 {la[-1]:.4f} vs bf16 {lc[-1]:.4f} at step 8")
         last = json.loads(open(os.path.join(root, "a", "train_log.jsonl")).readlines()[-1])
         check("train: the log reports the expert load imbalance", "ep_rows_max_over_mean" in last,
               str(last.get("ep_rows_max_over_mean")))
@@ -912,6 +924,20 @@ def test_zero():
             return
     worst = max(max_rel(torch.from_numpy(a), b) for a, b in zip(res2[0][1]["params"], ref))
     check("zero: state saved on 3 ranks, resumed on 2 == 4 steps in one go", worst < 1e-6, f"max rel {worst:.1e}")
+    # bf16-stored moments (expert_adam_bf16): close to fp32 AdamW, and its stochastic rounding keeps v moving
+    from micro_engram.nemochonk.zero import AdamWBf16State
+    g = torch.Generator().manual_seed(0)
+    p0 = torch.randn(64, 32, generator=g)
+    a, b = torch.nn.Parameter(p0.clone()), torch.nn.Parameter(p0.clone())
+    oa, ob = torch.optim.AdamW([a], lr=1e-3, weight_decay=0.01), AdamWBf16State([b], lr=1e-3, weight_decay=0.01)
+    for i in range(300):
+        gr = torch.randn(64, 32, generator=g) * (0.1 + 0.9 * (i % 7) / 7)
+        a.grad, b.grad = gr.clone(), gr.clone()
+        oa.step()
+        ob.step()
+    ua, ub = a.detach() - p0, b.detach() - p0
+    check("zero: AdamW with bf16 moments (stochastic rounding) ~ fp32 AdamW over 300 steps",
+          float((ua - ub).norm() / ua.norm()) < 0.03, f"update diff {float((ua - ub).norm() / ua.norm()):.2%}")
 
 
 # --------------------------------------------------------------------------- eval (merge comparison script)
