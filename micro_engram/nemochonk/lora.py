@@ -11,7 +11,14 @@ then drop groups one at a time if memory does not fit).
 Never adapted: routed experts (frozen MXFP4), router, DSA indexer, norms, wide-residual logits,
 embedding and output head.
 """
+import os
+
+import torch
+
 from .model import DenseFFN, GDPMixer, Linear, SparseMQA
+
+ADAPTER_FILE = "adapter_model.safetensors"
+ADAPTER_CONFIG = "adapter_config.json"
 
 GROUPS = ("attn", "gdp", "gdp_gates", "shared_experts", "dense_mlp", "latent")
 
@@ -54,3 +61,18 @@ def add_lora(model, groups=GROUPS, r: int = 16, alpha: float = 32, dropout: floa
 
 def lora_state_dict(model) -> dict:
     return {n: p.detach() for n, p in model.named_parameters() if n.endswith(("lora_A", "lora_B"))}
+
+
+def load_adapter_into(named_params, folder):
+    """Copy an adapter file into LoRA parameters (names must match exactly)."""
+    from safetensors.torch import load_file
+
+    sd = load_file(os.path.join(folder, ADAPTER_FILE))
+    params = dict(named_params)
+    if set(sd) != set(params):
+        miss, extra = sorted(set(params) - set(sd)), sorted(set(sd) - set(params))
+        raise ValueError(f"adapter {folder} does not match this model's LoRA targets: "
+                         f"missing {miss[:5]} ({len(miss)}), unexpected {extra[:5]} ({len(extra)})")
+    with torch.no_grad():
+        for n, p in params.items():
+            p.copy_(sd[n].to(p.dtype))

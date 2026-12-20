@@ -11,8 +11,8 @@
 #   - RSLoRA scale (read directly from adapter_config.json)
 #   - target_parameters (PEFT >=0.14 direct parameter targeting for MoE experts)
 #   - NemoChonk (Mistral 5 preview) adapters from micro_engram.nemochonk.train: detected from
-#     adapter_config.json ("format": "micro_engram.nemochonk.lora") and merged by
-#     merge_nemochonk_lora.py into a Mistral-format folder (same command line)
+#     adapter_config.json ("format": "micro_engram.nemochonk.lora") and merged here, streaming
+#     (self-contained: no other file needed), into a Mistral-format folder for llama.cpp
 #   - base params trained next to the LoRA by the micro_engram Axolotl plugin
 #     (qlora_port_train_embeddings / qlora_port_train_value_res_lambda): the
 #     micro_engram_base_params.rank*.{safetensors,json} files REPLACE those base tensors.
@@ -91,18 +91,116 @@ def _is_nemochonk_adapter(folder: Path) -> bool:
         return json.load(f).get('format') == 'micro_engram.nemochonk.lora'
 
 
-if _is_nemochonk_adapter(lora_path):
-    import sys
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from merge_nemochonk_lora import merge as merge_nemochonk
+def _nemochonk_blocks(pattern: str):
+    """hybrid_layer_pattern -> [(mixer sublayer, ffn sublayer or None)] per block: a mixer (M = GDP,
+    * = sparse attention) owns the FFN after it (- = dense MLP, E = latent MoE), as the trainer groups them."""
+    import re
+    blocks, pos = [], 0
+    for m in re.finditer(r"[M*][-E]?", pattern):
+        if m.start() != pos:
+            break
+        pos = m.end()
+        blocks.append((m.start(), m.start() + 1 if len(m.group()) == 2 else None))
+    if pos != len(pattern):
+        raise ValueError(f"invalid hybrid_layer_pattern at {pos}: {pattern!r}")
+    return blocks
 
+
+def _nemochonk_target(module_name: str, blocks) -> str:
+    """Trainer module name of a LoRA target (layers.<block>.<path>) -> checkpoint tensor name."""
+    _, b, rest = module_name.split(".", 2)
+    mixer, ffn = blocks[int(b)]
+    if rest.startswith("attention."):
+        return f"layers.{mixer}.{rest}.weight"
+    if rest.startswith("ffn."):  # dense MLP: the checkpoint nests it once more
+        return f"layers.{ffn}.ffn.{rest}.weight"
+    return f"layers.{ffn}.{rest}.weight"  # shared_experts.w1/w2, routed_expert_down_proj / up_proj
+
+
+def _fp8_to_bf16(w: torch.Tensor, qscale: torch.Tensor) -> torch.Tensor:
+    """fp8 weight + its block scale (E8M0 uint8 or fp32) -> bf16 (exact: MXFP8)."""
+    s = (qscale.to(torch.int32) << 23).view(torch.float32) if qscale.dtype == torch.uint8 else qscale.float()
+    if s.numel() == 1:
+        return (w.float() * s.reshape(())).to(torch.bfloat16)
+    m, n = s.shape
+    bm, bn = w.shape[0] // m, w.shape[1] // n
+    return (w.float().view(m, bm, n, bn) * s.view(m, 1, n, 1)).reshape(w.shape).to(torch.bfloat16)
+
+
+def merge_nemochonk(base: Path, adapter: Path, out: Path, extra_scale: float = 1.0):
+    """Stream the Mistral-format base shard by shard: each LoRA target becomes
+    bf16(W + scale * B @ A) (fp8 weights dequantized first, exactly), every other fp8 weight is
+    dequantized to bf16 (the output has no qscale tensors and no `quantization` block), everything
+    else -- the routed MXFP4 experts included -- is copied byte for byte. Low RAM: one tensor at a time."""
+    from safetensors import safe_open
+
+    with open(adapter / 'adapter_config.json') as f:
+        ac = json.load(f)
+    with open(base / 'params.json') as f:
+        params = json.load(f)
+    r, alpha = ac['r'], ac['alpha']
+    scale = (alpha / math.sqrt(r) if ac.get('rslora') else alpha / r) * extra_scale
+    log.info(f"NemoChonk LoRA: r={r}, alpha={alpha}{' (rsLoRA)' if ac.get('rslora') else ''}, groups "
+             f"{', '.join(ac.get('lora_groups', []))}: scale {scale:.6f}")
+    blocks = _nemochonk_blocks(params['hybrid_layer_pattern'])
+    lora = safetensors.torch.load_file(str(adapter / 'adapter_model.safetensors'))
+    targets = {}
+    for k in lora:
+        if k.endswith('.lora_A'):
+            mod = k[:-len('.lora_A')]
+            targets[_nemochonk_target(mod, blocks)] = (lora[k], lora[mod + '.lora_B'])
+    idx_file = base / 'consolidated.safetensors.index.json'
+    if idx_file.is_file():
+        shards = sorted(set(json.load(open(idx_file))['weight_map'].values()))
+    else:
+        shards = sorted(f.name for f in base.glob('consolidated*.safetensors'))
+    weight_map, done, total = {}, set(), 0
+    pbar = log.pb(shards).title("NemoChonk shards").manual()
+    for shard in pbar:
+        outd = {}
+        with safe_open(str(base / shard), 'pt', device='cpu') as h:
+            keys = set(h.keys())
+            for name in sorted(keys):
+                if name.endswith('.qscale_weight'):
+                    continue
+                t = h.get_tensor(name)
+                if t.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                    q = name[:-len('weight')] + 'qscale_weight'
+                    if q not in keys:
+                        raise KeyError(f"{name} is fp8 but {q} is not in the same shard")
+                    t = _fp8_to_bf16(t, h.get_tensor(q))
+                if name in targets:
+                    A, B = targets[name]
+                    t = (t.float() + (B.float() @ A.float()) * scale).to(torch.bfloat16)
+                    done.add(name)
+                outd[name] = t.contiguous()
+        safetensors.torch.save_file(outd, str(out / shard), metadata={'format': 'pt'})
+        for name, t in outd.items():
+            weight_map[name] = shard
+            total += t.numel() * t.element_size()
+        pbar.draw()
+    missing = sorted(set(targets) - done)
+    if missing:
+        raise KeyError(f"{len(missing)} LoRA targets not found in the base checkpoint, e.g. {missing[:3]}")
+    with open(out / 'consolidated.safetensors.index.json', 'w') as f:
+        json.dump({'metadata': {'total_size': total}, 'weight_map': weight_map}, f, indent=2)
+    params.pop('quantization', None)  # every weight is bf16 / MXFP4 now
+    with open(out / 'params.json', 'w') as f:
+        json.dump(params, f, indent=2)
+    for f in base.iterdir():
+        if f.is_file() and not f.name.endswith('.safetensors') and f.name not in (
+                'params.json', 'consolidated.safetensors.index.json'):
+            shutil.copy2(f, out / f.name)
+    log.info(f"NemoChonk: {len(done)} LoRA targets merged, {len(weight_map)} tensors written")
+
+
+if _is_nemochonk_adapter(lora_path):
     if args.gpu:
-        log.info("NemoChonk adapter: --gpu ignored (the merge runs on the CPU, ~57 GB of RAM)")
+        log.info("NemoChonk adapter: --gpu ignored (streams one tensor at a time on the CPU)")
     if args.base_params or args.no_base_params:
         log.info("NemoChonk adapter: --base-params / --no-base-params do not apply (only LoRA trains)")
-    log.info(f"NemoChonk adapter ({lora_path}): merging into the Mistral-format base {input_path}"
-             + (f", LoRA scale x{args.scale}" if args.scale != 1.0 else ""))
-    merge_nemochonk(str(input_path), str(lora_path), str(output_path), scale=args.scale)
+    log.info(f"NemoChonk adapter ({lora_path}): merging into the Mistral-format base {input_path}")
+    merge_nemochonk(input_path, lora_path, output_path, args.scale)
     log.info(f"Done: {output_path} (Mistral format: convert with llama.cpp's convert_hf_to_gguf.py)")
     raise SystemExit(0)
 

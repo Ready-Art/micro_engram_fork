@@ -21,9 +21,8 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from micro_engram.nemochonk.checkpoint import load_checkpoint, save_checkpoint  # noqa: E402
 from micro_engram.nemochonk.config import NemoChonkConfig  # noqa: E402
-from micro_engram.nemochonk.lora import add_lora  # noqa: E402
+from micro_engram.nemochonk.lora import ADAPTER_CONFIG, add_lora, load_adapter_into  # noqa: E402
 from micro_engram.nemochonk.model import NemoChonk  # noqa: E402
-from micro_engram.nemochonk.train import ADAPTER_CONFIG, load_adapter_into  # noqa: E402
 
 
 def merge(base, adapter, out, scale=1.0):

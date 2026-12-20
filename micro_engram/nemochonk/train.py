@@ -27,12 +27,10 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 from ..train.config import DatasetConfig
 from ..train.data import EpochPlan, collate
-from .lora import GROUPS
+from .lora import ADAPTER_CONFIG, ADAPTER_FILE, GROUPS, load_adapter_into  # noqa: F401
 
 LOG = logging.getLogger("micro_engram.nemochonk")
 STATE_FILE = "trainer_state.json"
-ADAPTER_FILE = "adapter_model.safetensors"
-ADAPTER_CONFIG = "adapter_config.json"
 OPTIM_FILE = "optimizer.pt"
 
 
@@ -249,21 +247,6 @@ def save_adapter(model, cfg, folder):
               os.path.join(folder, ADAPTER_FILE))
     with open(os.path.join(folder, ADAPTER_CONFIG), "w") as f:
         json.dump(adapter_config(cfg), f, indent=2)
-
-
-def load_adapter_into(named_params, folder):
-    """Copy an adapter file into LoRA parameters (names must match exactly)."""
-    from safetensors.torch import load_file
-
-    sd = load_file(os.path.join(folder, ADAPTER_FILE))
-    params = dict(named_params)
-    if set(sd) != set(params):
-        miss, extra = sorted(set(params) - set(sd)), sorted(set(sd) - set(params))
-        raise ValueError(f"adapter {folder} does not match this model's LoRA targets: "
-                         f"missing {miss[:5]} ({len(miss)}), unexpected {extra[:5]} ({len(extra)})")
-    with torch.no_grad():
-        for n, p in params.items():
-            p.copy_(sd[n].to(p.dtype))
 
 
 class Trainer:

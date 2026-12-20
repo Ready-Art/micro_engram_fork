@@ -12,7 +12,11 @@ References:
   87a9305, 2026-12-18). Runs on CPU and 3090s, converter reads the Mistral folder directly. This is the
   reference the PyTorch model is tested against.
 
-Owner decisions (2026-12-18): base frozen; plain LoRA on **attention, GDP mixers (incl. the `w_beta` /
+**Correction 2026-12-20:** the owner asked for **all linear, routed experts included** ("experts are basically
+the MLP"). The scope below excluded the routed experts by my misreading; the first full run trained without
+them. Expert LoRA is the next task.
+
+Recorded 2026-12-18 (misread, see above): base frozen; plain LoRA on **attention, GDP mixers (incl. the `w_beta` /
 `w_decay` gate projections), shared experts, the dense MLPs and the latent MoE projections
 (`routed_expert_down_proj` / `routed_expert_up_proj`)**; no LoRA on routed experts, router, indexer, embedding
 or output head. Start with every target on; if it does not fit, drop targets one at a time during fitting
@@ -111,7 +115,7 @@ coherent. Go.
 | nemochonk/train.py | config (pydantic, unknown keys are errors), data-parallel loop: loss sum / global trained tokens, LoRA grads all-reduced, AdamW (fused), cosine/linear/constant schedules, checkpoints (adapter + optimizer + scheduler, `trainer_state.json` last), auto-resume, `profile_step`, wandb. |
 | nemochonk/zero.py | AdamW with its state sharded over the GPUs (ZeRO-1): LoRA in one flat fp32 buffer, grads accumulate in place into a flat buffer, reduce-scatter -> global-norm clip -> AdamW on this rank's slice -> all-gather. == torch AdamW on the summed gradient; checkpoints hold the full state (resume on any GPU count). At r=128: 4.3 -> 1.4 + 2.9/world GiB per GPU. |
 | inspect_nemochonk_data.py | the exact samples a config trains on (same code, same cache), special tokens visible, trained tokens green (terminal) or highlighted (`--html`), plus a summary (trained %, lengths, samples with [THINK]). |
-| merge_lora.py (owner's usual command) | detects a NemoChonk adapter (`"format": "micro_engram.nemochonk.lora"` in adapter_config.json) and calls merge_nemochonk_lora.merge; `--scale` honored; PEFT adapters unchanged. |
+| merge_lora.py (owner's usual command) | detects a NemoChonk adapter (`"format": "micro_engram.nemochonk.lora"` in adapter_config.json) and merges it itself, self-contained (the owner copies this one script around): streams the shards, LoRA targets -> bf16(W + s B A) (fp8 dequantized first), other fp8 -> bf16, experts byte for byte; a few GB of RAM; `--scale` honored; PEFT adapters unchanged. merge_nemochonk_lora.py stays as the test reference. |
 | merge_nemochonk_lora.py | base + adapter -> Mistral folder (bf16 trunk, original MXFP4 bytes) for llama.cpp's converter; ~57 GB CPU RAM. |
 | configs/nemochonk_lora.yaml | example run. |
 
