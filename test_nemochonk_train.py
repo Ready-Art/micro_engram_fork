@@ -914,6 +914,94 @@ def test_zero():
     check("zero: state saved on 3 ranks, resumed on 2 == 4 steps in one go", worst < 1e-6, f"max rel {worst:.1e}")
 
 
+# --------------------------------------------------------------------------- eval (merge comparison script)
+def worker_eval(rank, world, port, q, root, release):
+    try:
+        os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE=str(world),
+                          LOCAL_RANK=str(rank), MICRO_ENGRAM_CPU="1")
+        torch.set_num_threads(1)
+        import logging
+        logging.basicConfig(level=logging.ERROR)
+        import yaml
+        from micro_engram.nemochonk.train import Trainer, load_config
+
+        cfg = train_cfg(root, release, os.path.join(root, "ev"), max_steps=3, learning_rate=0.05)
+        t = Trainer(load_config(cfg))
+        t.build()
+        t.train()
+        dist.barrier()
+        cfg_file = os.path.join(root, "cfg.yaml")
+        if rank == 0:
+            yaml.safe_dump(cfg, open(cfg_file, "w"))
+        dist.barrier()
+        import eval_nemochonk_merge as E
+        res, bins = E.main(["--config", cfg_file, "--adapter", os.path.join(root, "ev"), "--rows", "4", "--seeds", "0"])
+        q.put((rank, ([(n, l, c) for n, l, c in res], bins), None))
+    except Exception:
+        q.put((rank, None, traceback.format_exc()))
+
+
+def test_eval():
+    if not os.path.isfile(TEKKEN):
+        check("eval: tekken.json found", False, TEKKEN)
+        return
+    with tempfile.TemporaryDirectory() as root:
+        release = os.path.join(root, "release")
+        make_tiny_release(release)
+        res = _spawn(worker_eval, 2, 29790, root, release)
+        errs = [e for _, _, e in res if e]
+        if errs:
+            check("eval: ran", False, errs[0])
+            return
+        (variants, bins) = res[0][1]
+        got = {n: l for n, l, _ in variants}
+        changed = {n: c for n, _, c in variants}
+        check("eval: all variants ran", {"base", "lora", "merged-nearest", "merged-stochastic s0"} <= set(got), str(got))
+        # independent reference: the plain model on the same rows
+        from merge_nemochonk_lora import merge
+        from micro_engram.nemochonk.checkpoint import merged_experts
+        from micro_engram.nemochonk.data import Tekken, prepare
+        from micro_engram.nemochonk.shard import reference_loss_sum
+        from micro_engram.nemochonk.train import load_config
+        from micro_engram.train.data import collate
+
+        m = merge(release, os.path.join(root, "ev"), os.path.join(root, "merged"))  # plain model + adapter (unmerged)
+        cfg = load_config(train_cfg(root, release, os.path.join(root, "ev")))
+        tok = Tekken(release)
+        samples = prepare(cfg, tok)
+        tot = cnt = 0.0
+        rows = []
+        for b in bins:
+            c = collate(samples, [b], cfg.sequence_len, tok.pad_id)
+            rows.append({k: v.reshape(-1) for k, v in c.items()})
+
+        def ref_loss():
+            t, n = 0.0, 0
+            with torch.no_grad():
+                for r in rows:
+                    t += float(reference_loss_sum(m, r["input_ids"], r["position_ids"], r["labels"]))
+                    n += int((r["labels"] != -100).sum())
+            return t / n
+
+        lora_ref = ref_loss()
+        rel = abs(got["lora"] - lora_ref) / lora_ref
+        check("eval: `lora` == the plain model with the adapter (same rows)", rel < 2e-3, f"{got['lora']:.5f} vs {lora_ref:.5f}")
+        for blk in m.layers:  # merged-nearest: experts re-quantized, expert LoRA off, trunk LoRA on
+            if blk.spec.ffn == "moe" and blk.experts.has_lora():
+                ex = blk.experts
+                with torch.no_grad():
+                    w1, w2 = merged_experts(ex, "w1"), merged_experts(ex, "w2")
+                    ex.w1_packed.copy_(w1)
+                    ex.w2_packed.copy_(w2)
+                ex.lora_scale = 0.0
+        near_ref = ref_loss()
+        rel = abs(got["merged-nearest"] - near_ref) / near_ref
+        check("eval: `merged-nearest` == the plain model with merged experts", rel < 2e-3,
+              f"{got['merged-nearest']:.5f} vs {near_ref:.5f}; {100 * changed['merged-nearest']:.2f}% expert values changed")
+        check("eval: base differs from lora (the adapter does something)", abs(got["base"] - got["lora"]) > 1e-3,
+              f"base {got['base']:.4f}, lora {got['lora']:.4f}")
+
+
 def main():
     which = sys.argv[1:] or ["experts", "exchange", "shard", "expert_lora", "load", "zero", "data", "config", "train"]
     for w in which:
