@@ -69,10 +69,11 @@ parser.add_argument('--base-params', default=None,
                          'the LoRA by the micro_engram Axolotl plugin: embeddings, value_res_lambda). '
                          'Default: looked up in lora_path.')
 parser.add_argument('--no-base-params', action='store_true', help='Ignore trained base params even if present.')
-parser.add_argument('--expert-rounding', choices=('nearest', 'stochastic'), default='nearest',
-                    help='NemoChonk expert LoRA: how W + BA goes back to MXFP4 (original block scales kept). '
-                         'nearest erases updates smaller than half a grid step; stochastic keeps them on average '
-                         '(noisy). Compare by eval loss.')
+parser.add_argument('--expert-rounding', choices=('nearest', 'stochastic', 'none'), default='nearest',
+                    help='NemoChonk expert LoRA: how W + BA is written. nearest / stochastic: back to MXFP4 on the '
+                         'original block scales (nearest erases updates under half a grid step; stochastic keeps them '
+                         'on average, noisy). none: bf16 experts, unrounded -- for a Q8_0 GGUF (needs the llama.cpp '
+                         'converter patch llama_cpp/nemochonk_bf16_experts.patch; ~180 GB of experts on disk).')
 parser.add_argument('--seed', type=int, default=0, help='Seed of --expert-rounding stochastic.')
 args = parser.parse_args()
 
@@ -204,8 +205,9 @@ def merge_nemochonk(base: Path, adapter: Path, out: Path, extra_scale: float = 1
     if any('.experts.lora_' in k for k in lora):
         er, ea = ac['expert_r'], ac['expert_alpha']
         expert_scale = (ea / math.sqrt(er) if ac.get('rslora') else ea / er) * extra_scale
-        log.info(f"NemoChonk expert LoRA: r={er}, alpha={ea}: scale {expert_scale:.6f}; rounding back to MXFP4: "
-                 f"{expert_rounding} (original block scales)")
+        log.info(f"NemoChonk expert LoRA: r={er}, alpha={ea}: scale {expert_scale:.6f}; experts written "
+                 + ("as bf16 (unrounded, for Q8_0)" if expert_rounding == 'none'
+                    else f"back to MXFP4: {expert_rounding} (original block scales)"))
         for k in lora:
             if k.endswith('.experts.lora_A1'):
                 b = int(k.split('.')[1])
@@ -217,6 +219,7 @@ def merge_nemochonk(base: Path, adapter: Path, out: Path, extra_scale: float = 1
                 expert_lora[sub] = (lora[pre + 'lora_A1'], lora[pre + 'lora_B1'], lora[pre + 'lora_A2'], lora[pre + 'lora_B2'])
     gen = torch.Generator().manual_seed(seed)
     exp_done, exp_vals, exp_changed = 0, 0, 0
+    bf16_scales = set()  # with --expert-rounding none: the MXFP4 scales of experts written as bf16 are dropped
     weight_map, done, total = {}, set(), 0
     pbar = log.pb(shards).title("NemoChonk shards").manual()
     for shard in pbar:
@@ -244,11 +247,19 @@ def merge_nemochonk(base: Path, adapter: Path, out: Path, extra_scale: float = 1
                     A, B = (A1[e], B1[e]) if w == 'w1' else (A2[e], B2[e])
                     sc = h.get_tensor(name + '_scale')
                     old = _mxfp4_values(t, sc)
-                    t = _mxfp4_requant(old + (B.float() @ A.float()) * expert_scale, sc, expert_rounding, gen)
+                    new = old + (B.float() @ A.float()) * expert_scale
                     exp_done += 1
                     exp_vals += old.numel()
-                    exp_changed += int((_mxfp4_values(t, sc) != old).sum())
+                    if expert_rounding == 'none':  # bf16, unrounded: llama.cpp quantizes it (Q8_0)
+                        t = new.to(torch.bfloat16)
+                        exp_changed += int((t.float() != old).sum())
+                        bf16_scales.add(name + '_scale')
+                    else:
+                        t = _mxfp4_requant(new, sc, expert_rounding, gen)
+                        exp_changed += int((_mxfp4_values(t, sc) != old).sum())
                 outd[name] = t.contiguous()
+        for k in [k for k in outd if k in bf16_scales]:
+            del outd[k]
         safetensors.torch.save_file(outd, str(out / shard), metadata={'format': 'pt'})
         for name, t in outd.items():
             weight_map[name] = shard
@@ -270,8 +281,15 @@ def merge_nemochonk(base: Path, adapter: Path, out: Path, extra_scale: float = 1
         want = sum(A1.shape[0] for A1, *_ in expert_lora.values()) * 2
         if exp_done != want:
             raise KeyError(f"expert LoRA: {exp_done} expert tensors merged, expected {want}")
-        log.info(f"NemoChonk experts: {exp_done} expert matrices merged; {100 * exp_changed / max(1, exp_vals):.3f}% of "
-                 f"their values changed after rounding to MXFP4 ({expert_rounding})")
+        if expert_rounding == 'none':
+            log.info(f"NemoChonk experts: {exp_done} expert matrices merged and written as bf16 (unrounded; "
+                     f"{100 * exp_changed / max(1, exp_vals):.3f}% of values differ from the base). Convert with the "
+                     f"patched llama.cpp converter (llama_cpp/nemochonk_bf16_experts.patch), --outtype q8_0")
+        else:
+            log.info(f"NemoChonk experts: {exp_done} expert matrices merged; {100 * exp_changed / max(1, exp_vals):.3f}% of "
+                     f"their values changed after rounding to MXFP4 ({expert_rounding})"
+                     + ("  <- most of the expert LoRA was rounded away: consider --expert-rounding none + Q8_0"
+                        if exp_changed < 0.05 * exp_vals else ""))
     log.info(f"NemoChonk: {len(done)} LoRA targets merged, {len(weight_map)} tensors written")
 
 

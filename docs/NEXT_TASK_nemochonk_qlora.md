@@ -203,6 +203,18 @@ Not done: keeping expert pre-activations for the backward (+0.7 GB; only ~1.5 GB
 Tests: sharded EP with expert LoRA == plain model (loss 1e-7, trunk grads exact, expert grads 2.6e-3); merged
 experts == reference requant; stop + resume bit-exact incl. expert adapters and their Adam state.
 
+### Serving the expert LoRA: Q8_0 experts (2026-12-21)
+
+First real expert-LoRA checkpoint (560 steps) merged with --expert-rounding nearest: **0.235% of expert values
+changed** -- MXFP4's grid erased nearly all of the expert training. llama.cpp's converter passes MXFP4 experts
+through as raw MXFP4 (conversion/nemochonk.py), so --outtype q8_0 alone never touches them. Path that keeps it:
+1. `merge_lora.py ... --expert-rounding none`: experts written bf16 = dequant(W) + scale B A (~180 GB on disk);
+2. llama.cpp with `llama_cpp/nemochonk_bf16_experts.patch` (conversion/nemochonk.py: experts without
+   weight_scale are stacked and quantized per --outtype instead of passed through as MXFP4);
+3. `convert_hf_to_gguf.py <merged> --mistral-format --outtype q8_0` -> Q8_0 experts (~95 GB) + Q8_0 trunk.
+Tested on the tiny model end to end: Q8_0 experts carry W + scale B A within 4% of the update (Q8_0's own
+rounding); the MXFP4 nearest path lost 61% there. (Owner prefers vLLM W8A16 INT8 Marlin long-term: same idea.)
+
 ## Phases still to do
 
 2. Real weights on the 6x3090: load (per-rank, sharded), eval loss on held-out text + greedy generation,
