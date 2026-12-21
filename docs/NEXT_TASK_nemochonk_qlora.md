@@ -215,6 +215,17 @@ through as raw MXFP4 (conversion/nemochonk.py), so --outtype q8_0 alone never to
 Tested on the tiny model end to end: Q8_0 experts carry W + scale B A within 4% of the update (Q8_0's own
 rounding); the MXFP4 nearest path lost 61% there. (Owner prefers vLLM W8A16 INT8 Marlin long-term: same idea.)
 
+### Serving option without forking llama.cpp: runtime LoRA (2026-12-21, owner's choice to test)
+
+Stock llama.cpp applies LoRA to MoE experts at runtime (nemochonk -> build_moe_ffn -> build_lora_mm_id; per-expert
+3-D lora_a/lora_b validated in src/llama-adapter.cpp). `nemochonk_lora_to_gguf.py` (ours, no llama.cpp change)
+writes our adapter as a llama.cpp LoRA GGUF, reusing llama.cpp's NemoChonk converter class for tensor names and
+the GDP row reordering (wk / wv / w_beta) and llama.cpp's LoraTorchTensor; trunk / expert scales folded into B,
+adapter alpha 0. Serve the ORIGINAL release GGUF + `--lora`: expert LoRA exact, base unchanged (48 GB of MXFP4
+experts), adapter ~4.7 GB f16. Test `llama_cpp/test/compare_nemochonk_lora.py` (CPU llama.cpp, tiny model): the
+adapter's effect in llama.cpp == ours within the two-run noise floor (cosine 0.9988), every group checked alone.
+The Q8_0 converter patch above stays unused unless chosen.
+
 ## Phases still to do
 
 2. Real weights on the 6x3090: load (per-rank, sharded), eval loss on held-out text + greedy generation,
