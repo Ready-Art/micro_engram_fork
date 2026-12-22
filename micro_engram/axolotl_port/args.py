@@ -1,10 +1,13 @@
 """Config keys of the micro_engram Axolotl port plugin (merged into Axolotl's config schema)."""
 from typing import Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class QLoRAPortArgs(BaseModel):
+    # Any model: 0.2 = at every 20% of an epoch, save and keep that checkpoint for good in
+    # output_dir/kept/, without optimizer state; save_total_limit only rotates checkpoint-N.
+    keep_every_epochs: Optional[float] = Field(default=None, gt=0)
     # item 5: profile this optimizer step (1-based; 3 = after the optimizer state exists).
     qlora_port_profile_step: Optional[int] = None
     # item 1: global layers probe each call for packed rows (not Axolotl's static sample_packing).

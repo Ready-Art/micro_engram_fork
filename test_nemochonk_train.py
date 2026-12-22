@@ -505,7 +505,7 @@ def worker_train(rank, world, port, root, release, q):
         res = {}
         # a: 8 steps in one go (checkpoint at 4)
         t = Trainer(load_config(train_cfg(root, release, os.path.join(root, "a"), save_steps=4, profile_step=2,
-                                          ddp_timeout=600)))
+                                          ddp_timeout=600, save_total_limit=1, keep_every_epochs=1.0)))
         t.build()
         t.train()
         res["a_log"] = [json.loads(x)["loss"] for x in open(os.path.join(root, "a", "train_log.jsonl"))] if rank == 0 else None
@@ -575,9 +575,26 @@ def test_train():
         check("train: profile_step writes rank 0's kernel table only (no multi-GB timeline by default)",
               prof == ["rank0_step2.txt"], str(prof))
         ckpts = sorted(os.listdir(os.path.join(root, "a")))
-        check("train: checkpoints + final adapter written",
-              {"checkpoint-4", "checkpoint-8", "adapter_model.safetensors", "adapter_config.json"} <= set(ckpts),
-              str(ckpts))
+        check("train: save_total_limit 1 leaves the last checkpoint + the final adapter",
+              [c for c in ckpts if c.startswith("checkpoint-")] == ["checkpoint-8"] and
+              {"adapter_model.safetensors", "adapter_config.json"} <= set(ckpts), str(ckpts))
+        from safetensors.torch import load_file as _lf
+        kept_dir = os.path.join(root, "a", "kept")
+        kept = sorted(os.listdir(kept_dir))
+        files = [sorted(os.listdir(os.path.join(kept_dir, k))) for k in kept]
+        final = _lf(os.path.join(root, "a", "adapter_model.safetensors"))
+        k6 = _lf(os.path.join(kept_dir, kept[-1], "adapter_model.safetensors")) if kept else {}
+        check("train: keep_every_epochs keeps adapter-only copies that outlive the rotation",
+              kept == ["epoch-1.00-step-3", "epoch-2.00-step-6"] and
+              all(f == ["adapter_config.json", "adapter_model.safetensors"] for f in files) and
+              set(k6) == set(final) and any(not torch.equal(k6[n], final[n]) for n in final), f"{kept} {files}")
+        from micro_engram.nemochonk.train import milestone
+        for n_ep in (1475, 1650, 1647, 7):
+            got = [(i, round(m, 6)) for i in range(1, 2 * n_ep + 1)
+                   if (m := milestone(0.2, (i - 1) / n_ep, i / n_ep)) is not None]
+            check(f"train: 20% marks over 2 epochs of {n_ep} steps", [m for _, m in got] ==
+                  [round(0.2 * k, 6) for k in range(1, 11)] and got[4][0] == n_ep and got[9][0] == 2 * n_ep,
+                  f"steps {[i for i, _ in got]}")
 
         # merge: the merged base == base + adapter
         from merge_nemochonk_lora import merge

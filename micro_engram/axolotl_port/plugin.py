@@ -205,6 +205,12 @@ class QLoRAPortPlugin(BasePlugin):
             from . import trainable
 
             out.append(trainable.callback(lambda: trainer.model, TrainerCallback))
+        keep = cfg.get("keep_every_epochs")
+        if keep:  # after `trainable`: its files are in the checkpoint by then
+            from ..keep import hf_callback
+
+            out.append(hf_callback(float(keep), TrainerCallback, lambda m: LOG.warning("[qlora_port] %s", m)))
+            LOG.warning("[qlora_port] keep_every_epochs %s: marks kept in %s/kept", keep, trainer.args.output_dir)
         return out
 
 

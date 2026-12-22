@@ -33,6 +33,7 @@ activation_offloading: true
 prefetch_blocks: true
 
 save_steps: 50
-save_total_limit: 3
+save_total_limit: 2                     # rolling checkpoints, only for resuming
+keep_every_epochs: 0.2                  # every 20% of an epoch: adapter kept for good in output_dir/kept/ (never rotated)
 logging_steps: 1
 profile_step: 3                         # -> output_dir/profile/rank0_step3.txt (top kernels) + .json timeline

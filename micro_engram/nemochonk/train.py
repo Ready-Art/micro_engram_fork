@@ -26,6 +26,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from ..train.config import DatasetConfig
+from ..keep import fsync_tree, keep_checkpoint, milestone
 from ..train.data import EpochPlan, collate
 from .lora import ADAPTER_CONFIG, ADAPTER_FILE, GROUPS, load_adapter_into  # noqa: F401
 
@@ -85,7 +86,9 @@ class NemoChonkTrainConfig(BaseModel):
     loss_chunk_tokens: int = 2048
     # --- checkpoints / logging
     save_steps: Optional[int] = None
-    save_total_limit: Optional[int] = None
+    save_total_limit: Optional[int] = None            # rolling checkpoint-N kept for resuming (2 is enough)
+    keep_every_epochs: Optional[float] = None         # 0.2: at every 20% of an epoch, also keep the adapter for good
+                                                      # in output_dir/kept/ (no optimizer state; never rotated)
     auto_resume_from_checkpoints: bool = True
     resume_from_checkpoint: Optional[str] = None
     logging_steps: int = 1
@@ -104,6 +107,8 @@ class NemoChonkTrainConfig(BaseModel):
             raise ValueError(f"unknown lora_groups {sorted(bad)}; choose from {GROUPS}")
         if not self.lora_groups:
             raise ValueError("lora_groups is empty: nothing to train")
+        if self.keep_every_epochs is not None and self.keep_every_epochs <= 0:
+            raise ValueError("keep_every_epochs must be > 0 (0.2 = every 20% of an epoch)")
         if "experts" in self.lora_groups and not self.expert_parallel:
             raise ValueError("the experts LoRA group needs expert_parallel: true (each GPU trains its own experts)")
         return self
@@ -254,7 +259,10 @@ def save_adapter(model, cfg, folder, experts=None):
     os.makedirs(folder, exist_ok=True)
     sd = {n: p.detach().float().cpu().contiguous() for n, p in model.lora_named_parameters()}
     sd.update({n: t.float().contiguous() for n, t in (experts or {}).items()})
-    save_file(sd, os.path.join(folder, ADAPTER_FILE))
+    path = os.path.join(folder, ADAPTER_FILE)
+    if os.path.exists(path):  # a kept/ copy may be a hard link to it: write a new file, not into that one
+        os.remove(path)
+    save_file(sd, path)
     with open(os.path.join(folder, ADAPTER_CONFIG), "w") as f:
         json.dump(adapter_config(cfg), f, indent=2)
 
@@ -384,6 +392,7 @@ class Trainer:
             except ImportError:
                 self.pbar = None
         t_last, toks = time.time(), 0
+        saved = None
         while self.global_step < self.total_steps:
             n_ep = self.plan.steps_per_epoch(self.epoch)
             if self.step_in_epoch >= n_ep:
@@ -411,11 +420,14 @@ class Trainer:
                              "trained_tokens_per_s": round(toks / max(dt, 1e-9), 1)})
                 self._log(logs)
                 t_last, toks = time.time(), 0
-            if cfg.save_steps and self.global_step % cfg.save_steps == 0:
-                self.save_checkpoint()
+            now = self.epoch + self.step_in_epoch / max(1, n_ep)
+            mark = milestone(cfg.keep_every_epochs, now - 1 / max(1, n_ep), now)
+            if mark is not None or (cfg.save_steps and self.global_step % cfg.save_steps == 0):
+                self.save_checkpoint(keep=mark)
+                saved = self.global_step
         if self.pbar is not None:
             self.pbar.close()
-        if not cfg.save_steps or self.global_step % cfg.save_steps:
+        if saved != self.global_step:
             self.save_checkpoint()
         experts = self.model.full_expert_lora()  # collective
         if self.rank == 0:
@@ -505,7 +517,8 @@ class Trainer:
                    config=cfg.model_dump(), resume="allow")
 
     # ------------------------------------------------------------------ checkpoints
-    def save_checkpoint(self):
+    def save_checkpoint(self, keep=None):
+        """checkpoint-N (resumable, rotated); `keep` = an epoch mark: also its adapter in kept/ for good."""
         cfg = self.cfg
         folder = os.path.join(cfg.output_dir, f"checkpoint-{self.global_step}")
         opt_state = self.zero.state_dict()  # collective: gathers the optimizer slices
@@ -519,12 +532,17 @@ class Trainer:
             save_adapter(self.model, cfg, folder, experts)
             torch.save({"optimizer": opt_state, "scheduler": self.sched.state_dict(),
                         "rng": torch.get_rng_state()}, os.path.join(folder, OPTIM_FILE))
-        dist.barrier()  # every file is written before trainer_state.json marks the checkpoint complete
+        dist.barrier()
         if self.rank == 0:
+            fsync_tree(folder)  # on disk before trainer_state.json marks the checkpoint complete
             with open(os.path.join(folder, STATE_FILE), "w") as f:
                 json.dump({"global_step": self.global_step, "epoch": self.epoch, "step_in_epoch": self.step_in_epoch,
                            "total_steps": self.total_steps, "trainer": "micro_engram.nemochonk.train"}, f, indent=2)
-            self._rotate()
+            fsync_tree(folder)
+            if keep is not None:
+                d = keep_checkpoint(folder, cfg.output_dir, keep, self.global_step)
+                _log0(f"[nemochonk] kept for good (adapter only): {d}")
+            self._rotate()  # only now: the new checkpoint is safely on disk, even through a power loss
         dist.barrier()
         _log0(f"[nemochonk] saved {folder}")
 

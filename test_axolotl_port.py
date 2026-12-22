@@ -382,7 +382,70 @@ def test_fail_fast():
     check("fail fast: off in a single-process run", not patches.install_fail_fast())
 
 
+# ----------------------------------------------------------------------------- keep_every_epochs
+def test_keep_every_epochs():
+    """A real HF Trainer (what Axolotl runs), any model: marks kept without optimizer state, rotation of
+    checkpoint-N untouched, and a resumed run neither misses nor repeats a mark."""
+    from transformers import LlamaConfig, LlamaForCausalLM, Trainer, TrainerCallback, TrainingArguments
+
+    from micro_engram.keep import hf_callback, milestone
+
+    torch.manual_seed(0)
+    model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+                                         num_attention_heads=2, num_key_value_heads=2))
+    data = [{"input_ids": torch.arange(8) % 32, "labels": torch.arange(8) % 32} for _ in range(20)]  # 10 steps / epoch
+    with tempfile.TemporaryDirectory() as d:
+        def run(max_steps, resume=None):
+            args = TrainingArguments(output_dir=d, per_device_train_batch_size=2, max_steps=max_steps, save_steps=3,
+                                     save_strategy="steps", save_total_limit=2, report_to=[], logging_steps=50,
+                                     use_cpu=True, disable_tqdm=True)
+            Trainer(model=model, args=args, train_dataset=data,
+                    callbacks=[hf_callback(0.5, TrainerCallback)]).train(resume_from_checkpoint=resume)
+
+        run(12)
+        first = sorted(os.listdir(os.path.join(d, "kept")))
+        run(20, resume=os.path.join(d, "checkpoint-12"))
+        kept = sorted(os.listdir(os.path.join(d, "kept")))
+        ckpts = sorted(int(c.split("-")[1]) for c in os.listdir(d) if c.startswith("checkpoint-"))
+        want = [f"epoch-{e}-step-{n}" for e, n in (("0.50", 5), ("1.00", 10), ("1.50", 15), ("2.00", 20))]
+        check("keep_every_epochs: every mark kept, across a resume", first == want[:2] and kept == want, (first, kept))
+        check("keep_every_epochs: save_total_limit still rotates checkpoint-N", len(ckpts) == 2 and ckpts[-1] == 20, ckpts)
+        files = sorted(os.listdir(os.path.join(d, "kept", want[0])))
+        full = sorted(os.listdir(os.path.join(d, f"checkpoint-{ckpts[-1]}")))
+        check("keep_every_epochs: kept copies have the model, not the resume files", "model.safetensors" in files
+              and "optimizer.pt" in full and set(full) - set(files) ==
+              {f for f in full if f.startswith(("optimizer", "scheduler", "rng_state", "trainer_state"))}, (files, full))
+        LlamaForCausalLM.from_pretrained(os.path.join(d, "kept", want[0]))  # loads although checkpoint-5 is gone
+    for n in (1475, 1650, 1647, 7):
+        got = [i for i in range(1, 2 * n + 1) if milestone(0.2, (i - 1) / n, i / n) is not None]
+        check(f"keep_every_epochs: 10 marks in 2 epochs of {n} steps", len(got) == 10 and n in got and 2 * n in got, got)
+
+
+def test_keep_plugin():
+    """The plugin adds the callback for any model, from the key as written in the YAML."""
+    from micro_engram.axolotl_port.args import QLoRAPortArgs
+
+    base = types.ModuleType("axolotl.integrations.base")
+    base.BasePlugin = object
+    stubs = {"axolotl": types.ModuleType("axolotl"), "axolotl.integrations": types.ModuleType("axolotl.integrations"),
+             "axolotl.integrations.base": base}
+    missing = {k: v for k, v in stubs.items() if k not in sys.modules}
+    sys.modules.update(missing)
+    try:
+        from micro_engram.axolotl_port.plugin import QLoRAPortPlugin
+        tr = types.SimpleNamespace(args=types.SimpleNamespace(output_dir="out"), model=None)
+        on = QLoRAPortPlugin().add_callbacks_post_trainer(QLoRAPortArgs(keep_every_epochs=0.2).model_dump(), tr)
+        off = QLoRAPortPlugin().add_callbacks_post_trainer(QLoRAPortArgs().model_dump(), tr)
+    finally:
+        for k in missing:
+            sys.modules.pop(k, None)
+    check("keep_every_epochs: the plugin adds the callback only when set",
+          [type(c).__name__ for c in on] == ["KeepEveryEpochs"] and off == [], (on, off))
+
+
 if __name__ == "__main__":
+    test_keep_every_epochs()
+    test_keep_plugin()
     test_collator()
     test_global_layers()
     test_loss_normalization()
