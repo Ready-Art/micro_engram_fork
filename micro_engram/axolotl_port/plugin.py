@@ -168,6 +168,8 @@ class QLoRAPortPlugin(BasePlugin):
                         "fp32 embedding, its gradient and Adam state sit in the root FSDP unit")
 
     def post_trainer_create(self, cfg, trainer):
+        if cfg.get("qlora_port_lr_epoch_decay"):
+            patches.record_steps_per_epoch(trainer)
         if cfg.get("qlora_port_average_tokens_across_devices"):  # opt-in
             LOG.warning("[qlora_port] average_tokens_across_devices: %s",
                         patches.average_tokens_across_devices(trainer))
@@ -191,7 +193,11 @@ class QLoRAPortPlugin(BasePlugin):
                         cfg.get("lr_scheduler"))
         warmup = trainer.args.get_warmup_steps(num_training_steps)
         epochs = cfg.get("num_epochs") or trainer.args.num_train_epochs
-        return patches.epoch_step_scheduler(optimizer, num_training_steps, warmup, epochs, float(factor))
+        per_epoch = getattr(trainer, "_me_steps_per_epoch", None)
+        if per_epoch is None and (cfg.get("max_steps") or 0) > 0:
+            LOG.warning("[qlora_port] steps per epoch unknown: the LR drops every max_steps / num_epochs steps; "
+                        "check that num_epochs (%s) is what max_steps covers", epochs)
+        return patches.epoch_step_scheduler(optimizer, num_training_steps, warmup, epochs, float(factor), per_epoch)
 
     def add_callbacks_post_trainer(self, cfg, trainer):
         from transformers import TrainerCallback

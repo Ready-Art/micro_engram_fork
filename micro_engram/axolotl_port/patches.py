@@ -260,14 +260,32 @@ def average_tokens_across_devices(trainer):
 
 
 # ----------------------------------------------------------------------------- LR: x factor per epoch
-def epoch_step_scheduler(optimizer, num_training_steps, warmup_steps, epochs, factor):
-    """Linear warmup from 0, then LR x ``factor ** epoch`` (epoch = step // steps_per_epoch, with
-    steps_per_epoch = num_training_steps / epochs). Same schedule as micro_engram.train's
+def record_steps_per_epoch(trainer):
+    """The HF Trainer works out the data's update steps per epoch right before it creates the scheduler,
+    but keeps them to itself: note them on the trainer. False if this version has no such method."""
+    inner = getattr(trainer, "set_initial_training_values", None)
+    if not callable(inner):
+        return False
+
+    def wrapped(*args, **kw):
+        out = inner(*args, **kw)
+        # (num_train_epochs, num_update_steps_per_epoch, ...); a dataloader without a length gives maxsize epochs
+        known = isinstance(out, tuple) and len(out) > 1 and out[0] < sys.maxsize and int(out[1]) > 0
+        trainer._me_steps_per_epoch = int(out[1]) if known else None
+        return out
+
+    trainer.set_initial_training_values = wrapped
+    return True
+
+
+def epoch_step_scheduler(optimizer, num_training_steps, warmup_steps, epochs, factor, per_epoch=None):
+    """Linear warmup from 0, then LR x ``factor ** epoch`` (epoch = step // per_epoch: the data's real
+    steps per epoch, right with any max_steps; if unknown, num_training_steps / epochs). Same schedule as micro_engram.train's
     ``micro_engram_lr_epoch_decay``. A LambdaLR: resuming restores the step, so the LR picks up
     where it was."""
     from torch.optim.lr_scheduler import LambdaLR
 
-    per_epoch = max(1, round(num_training_steps / max(float(epochs), 1e-9)))
+    per_epoch = max(1, per_epoch or round(num_training_steps / max(float(epochs), 1e-9)))
 
     def lr_lambda(step):
         if warmup_steps and step < warmup_steps:

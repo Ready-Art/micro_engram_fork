@@ -357,6 +357,13 @@ def worker_full(rank, world, port, root, model_dir, data):
                    num_epochs=2, lr_scheduler="cosine", warmup_ratio=0.2, profile_step=2, keep_every_epochs=0.5)
     t = _trainer(cfg)
     t.train()
+    n = t.plan.steps_per_epoch(0)
+    t = _trainer({**cfg, "output_dir": os.path.join(root, "run_decay"), "max_steps": 3 * n + 1, "num_epochs": 1,
+                  "micro_engram_lr_epoch_decay": 0.5, "warmup_ratio": None, "warmup_steps": 1})
+    if rank == 0:
+        f = t.scheduler.lr_lambdas[0]
+        with open(os.path.join(root, "decay.json"), "w") as fh:
+            json.dump([n, [f(s) for s in range(3 * n + 1)]], fh)
     dist.destroy_process_group()
 
 
@@ -396,6 +403,9 @@ def main():
               abs(r0["meta_loss"] - r0["loss"]) < 1e-4, f"{r0['meta_loss']} vs {r0['loss']}")
 
         mp.spawn(worker_full, args=(world, 29640, root, model_dir, data), nprocs=world)
+        n, fs = json.load(open(os.path.join(root, "decay.json")))
+        check("LR per-epoch decay with max_steps (num_epochs wrong): drops at the data's real epochs", n > 1 and
+              fs[1:] == [0.5 ** (s // n) for s in range(1, 3 * n + 1)], (n, fs))
         out = os.path.join(root, "run_full")
         ckpts = sorted(d for d in os.listdir(out) if d.startswith("checkpoint-"))
         check("save_total_limit keeps the newest checkpoints", len(ckpts) == 2, ckpts)

@@ -214,7 +214,7 @@ class Trainer:
         self.warmup = warm
         if cfg.micro_engram_lr_epoch_decay:
             return epoch_step_scheduler(self.dense_opt, self.total_steps, warm, float(cfg.num_epochs),
-                                        cfg.micro_engram_lr_epoch_decay)
+                                        cfg.micro_engram_lr_epoch_decay, per_epoch=self.plan.steps_per_epoch(0))
         from transformers import get_scheduler
 
         name, kw = cfg.lr_scheduler, dict(cfg.lr_scheduler_kwargs or {})

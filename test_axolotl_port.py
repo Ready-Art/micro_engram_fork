@@ -421,6 +421,60 @@ def test_keep_every_epochs():
         check(f"keep_every_epochs: 10 marks in 2 epochs of {n} steps", len(got) == 10 and n in got and 2 * n in got, got)
 
 
+def test_decay_real_epochs():
+    """qlora_port_lr_epoch_decay in a real HF Trainer: the LR drops where the data's epochs end, whatever
+    max_steps / num_epochs say."""
+    from transformers import LlamaConfig, LlamaForCausalLM, Trainer, TrainerCallback, TrainingArguments
+
+    base = types.ModuleType("axolotl.integrations.base")
+    base.BasePlugin = object
+    stubs = {"axolotl": types.ModuleType("axolotl"), "axolotl.integrations": types.ModuleType("axolotl.integrations"),
+             "axolotl.integrations.base": base}
+    missing = {k: v for k, v in stubs.items() if k not in sys.modules}
+    sys.modules.update(missing)
+    try:
+        from micro_engram.axolotl_port.plugin import QLoRAPortPlugin
+    finally:
+        for k in missing:
+            sys.modules.pop(k, None)
+    plugin = QLoRAPortPlugin()
+    model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+                                         num_attention_heads=2, num_key_value_heads=2))
+    data = [{"input_ids": torch.arange(8) % 32, "labels": torch.arange(8) % 32} for _ in range(21)]  # 11 batches
+
+    class T(Trainer):  # Axolotl's trainer asks the plugins for the scheduler here
+        def create_scheduler(self, num_training_steps, optimizer=None):
+            self.lr_scheduler = plugin.create_lr_scheduler(cfg, self, optimizer or self.optimizer, num_training_steps)
+            return self.lr_scheduler
+
+    def run(d, resume=None, **kw):
+        seen = {}
+
+        class Rec(TrainerCallback):
+            def on_step_begin(self, args, state, control, optimizer=None, **k):
+                seen[state.global_step] = optimizer.param_groups[0]["lr"]
+
+        args = TrainingArguments(output_dir=d, per_device_train_batch_size=2, gradient_accumulation_steps=2,
+                                 learning_rate=1e-3, warmup_steps=2, report_to=[], use_cpu=True, disable_tqdm=True,
+                                 save_steps=8, **kw)
+        tr = T(model=model, args=args, train_dataset=data, callbacks=[Rec()])
+        plugin.post_trainer_create({**cfg, "qlora_port_token_loss": False}, tr)
+        tr.train(resume_from_checkpoint=resume)
+        return seen
+
+    with tempfile.TemporaryDirectory() as d:  # 11 batches, 2 per step: 6 steps per epoch
+        want = {s: 1e-3 * (s / 2 if s < 2 else 0.5 ** (s // 6)) for s in range(15)}
+        cfg = {"qlora_port_lr_epoch_decay": 0.5, "max_steps": 15, "num_epochs": 1}
+        same = lambda got, w: got.keys() == w.keys() and all(abs(got[s] - w[s]) < 1e-12 for s in w)  # noqa: E731
+        got = run(d, max_steps=15, num_train_epochs=1)
+        check("LR decay in the HF Trainer: max_steps set, num_epochs wrong: drops at the real epochs", same(got, want), got)
+        got = run(d, resume=os.path.join(d, "checkpoint-8"), max_steps=15, num_train_epochs=1)
+        check("LR decay in the HF Trainer: same LRs after a resume", same(got, {s: want[s] for s in range(8, 15)}), got)
+        cfg = {"qlora_port_lr_epoch_decay": 0.5, "num_epochs": 2}
+        got = run(d, num_train_epochs=2)
+        check("LR decay in the HF Trainer: num_epochs only, as before", same(got, {s: want[s] for s in range(12)}), got)
+
+
 def test_keep_plugin():
     """The plugin adds the callback for any model, from the key as written in the YAML."""
     from micro_engram.axolotl_port.args import QLoRAPortArgs
@@ -444,6 +498,7 @@ def test_keep_plugin():
 
 
 if __name__ == "__main__":
+    test_decay_real_epochs()
     test_keep_every_epochs()
     test_keep_plugin()
     test_collator()

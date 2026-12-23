@@ -100,15 +100,16 @@ def check_canon(canon, vocab_size):
     return canon
 
 
-def epoch_step_scheduler(optimizer, num_training_steps, warmup_steps, epochs, factor):
+def epoch_step_scheduler(optimizer, num_training_steps, warmup_steps, epochs, factor, per_epoch=None):
     """Linear warmup from 0 (like Axolotl's schedulers), then factor ** epoch.
 
-    Epoch boundaries come from the step count: num_training_steps / epochs steps each.
+    `per_epoch`: the data's real steps per epoch (right with any max_steps); without it, epoch
+    boundaries come from the step count: num_training_steps / epochs steps each.
     Resuming restores the step, so the LR picks up where it was.
     """
     from torch.optim.lr_scheduler import LambdaLR
 
-    per_epoch = max(1, round(num_training_steps / max(epochs, 1e-9)))
+    per_epoch = max(1, per_epoch or round(num_training_steps / max(epochs, 1e-9)))
 
     def lr_lambda(step):
         if warmup_steps and step < warmup_steps:
