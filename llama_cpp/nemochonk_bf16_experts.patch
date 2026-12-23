@@ -1,0 +1,29 @@
+diff --git a/conversion/nemochonk.py b/conversion/nemochonk.py
+index 49b490c..93626c9 100644
+--- a/conversion/nemochonk.py
++++ b/conversion/nemochonk.py
+@@ -130,6 +130,13 @@ class NemoChonkModel(TextModel):
+                 continue
+             prefix = f"layers.{bid}.experts."
+             for proj, kind in (("w1", T.FFN_UP_EXP), ("w2", T.FFN_DOWN_EXP)):
++                if f"{prefix}0.{proj}.weight_scale" not in self.model_tensors:
++                    # unpacked (bf16) experts, e.g. a merged LoRA left unrounded: stacked here, then quantized
++                    # like any other tensor (--outtype), instead of passed through as MXFP4
++                    fns = [self.model_tensors.pop(f"{prefix}{eid}.{proj}.weight")
++                           for eid in range(self.hparams["moe"]["num_experts"])]
++                    self.model_tensors[f"{prefix}{proj}.stacked"] = lambda fns=fns: torch.stack([f() for f in fns])
++                    continue
+                 loaders = []
+                 for eid in range(self.hparams["moe"]["num_experts"]):
+                     name = f"{prefix}{eid}.{proj}.weight"
+@@ -139,6 +146,10 @@ class NemoChonkModel(TextModel):
+         super().prepare_tensors()
+ 
+     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None):
++        if name.endswith((".experts.w1.stacked", ".experts.w2.stacked")):
++            kind = T.FFN_UP_EXP if name.endswith(".w1.stacked") else T.FFN_DOWN_EXP
++            yield self.format_tensor_name(kind, bid), data_torch
++            return
+         if name.startswith("mtp_"):
+             kind = {
+                 "mtp_linear.weight": T.NEXTN_EH_PROJ,

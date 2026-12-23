@@ -1,6 +1,7 @@
 // Logits of a token sequence, for comparing llama.cpp + micro_engram with the PyTorch reference.
 //
 //   engram_logits MODEL.gguf OUT.bin MODE N_UBATCH N_SPLIT TOK...
+//   (env LORA=adapter.gguf: a LoRA adapter applied at scale 1)
 //
 // MODE:
 //   full   - all tokens in one llama_decode (split into ubatches of N_UBATCH)
@@ -120,6 +121,18 @@ int main(int argc, char ** argv) {
         cp.cb_eval = dump_cb;
     }
     llama_context * ctx = llama_init_from_model(model, cp);
+    if (const char * lp = getenv("LORA")) {  // optional LoRA adapter GGUF (scale 1)
+        llama_adapter_lora * ad = llama_adapter_lora_init(model, lp);
+        if (!ad) {
+            fprintf(stderr, "failed to load LoRA %s\n", lp);
+            return 1;
+        }
+        float scale = 1.0f;
+        if (llama_set_adapters_lora(ctx, &ad, 1, &scale) != 0) {
+            fprintf(stderr, "failed to set LoRA %s\n", lp);
+            return 1;
+        }
+    }
 
     runner r{ctx, llama_vocab_n_tokens(llama_model_get_vocab(model)), {}};
 

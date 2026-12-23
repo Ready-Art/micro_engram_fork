@@ -1,0 +1,39 @@
+# LoRA on NemoChonk (Mistral 5 preview), 6x RTX 3090:
+#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+#   torchrun --nproc-per-node 6 -m micro_engram.nemochonk.train configs/nemochonk_lora.yaml
+# Frozen base byte-sharded over the GPUs (~9.4 GB each), one block gathered at a time; LoRA
+# replicated. Every key is listed in micro_engram/nemochonk/train.py (unknown keys are errors).
+
+base_model: /mnt/oiseauxai1data1/modelweights/NemoChonk-Nano-95B-A7B-Preview
+
+# owner 2026-12-18: every group on to start; drop one at a time (dense_mlp, gdp_gates, ...) if it OOMs
+lora_groups: [attn, gdp, gdp_gates, shared_experts, dense_mlp, latent]
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+
+datasets:
+  - path: /path/to/train.jsonl          # {"messages": [{"role": ..., "content": ...}, ...]}
+    type: chat_template                 # mistral-common's tekken chat format (not a jinja template)
+    roles_to_train: [assistant]
+sequence_len: 4096                      # first profile run; then 8192 if memory allows
+dataset_prepared_path: /mnt/oiseauxai1data1/prepared/nemochonk
+reasoning_effort: low                   # [MODEL_SETTINGS] in every chat (owner 2026-12-19: low, the replies carry short CoT); serve with the same
+
+output_dir: /mnt/oiseauxai1data1/runs/nemochonk-lora-test
+micro_batch_size: 1
+gradient_accumulation_steps: 4
+num_epochs: 1
+learning_rate: 1.0e-4
+lr_scheduler: cosine
+cosine_min_lr_ratio: 0.1
+warmup_ratio: 0.05
+max_grad_norm: 1.0
+activation_offloading: true
+prefetch_blocks: true
+
+save_steps: 50
+save_total_limit: 2                     # rolling checkpoints, only for resuming
+keep_every_epochs: 0.2                  # every 20% of an epoch: adapter kept for good in output_dir/kept/ (never rotated)
+logging_steps: 1
+profile_step: 3                         # -> output_dir/profile/rank0_step3.txt (top kernels) + .json timeline

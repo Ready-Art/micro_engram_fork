@@ -18,6 +18,7 @@ import time
 import torch
 import torch.distributed as dist
 
+from ..keep import RESUME_ONLY, fsync_tree, keep_checkpoint, milestone
 from ..rows import ROWS_DIR, ROWS_OPTIM_DIR, RowTables, dist_rank_world
 from ..runconfig import (CONFIG_NAME, _params, _safe_fingerprint, build_config, build_slot, check_canon,
                          engram_requests, epoch_step_scheduler, write_config)
@@ -213,7 +214,7 @@ class Trainer:
         self.warmup = warm
         if cfg.micro_engram_lr_epoch_decay:
             return epoch_step_scheduler(self.dense_opt, self.total_steps, warm, float(cfg.num_epochs),
-                                        cfg.micro_engram_lr_epoch_decay)
+                                        cfg.micro_engram_lr_epoch_decay, per_epoch=self.plan.steps_per_epoch(0))
         from transformers import get_scheduler
 
         name, kw = cfg.lr_scheduler, dict(cfg.lr_scheduler_kwargs or {})
@@ -336,6 +337,7 @@ class Trainer:
             self._init_wandb()
         t_last, toks = time.time(), 0
         self.pbar = None
+        saved = None
         if self.rank == 0:
             from tqdm import tqdm
 
@@ -374,12 +376,15 @@ class Trainer:
                              "trained_tokens_per_s": round(toks / max(dt, 1e-9), 1)})
                 self._log(logs)
                 t_last, toks = time.time(), 0
-            if cfg.save_steps and self.global_step % cfg.save_steps == 0:
-                self.save_checkpoint()
+            now = self.epoch + self.step_in_epoch / max(1, n_ep)
+            mark = milestone(cfg.keep_every_epochs, now - 1 / max(1, n_ep), now)
+            if mark is not None or (cfg.save_steps and self.global_step % cfg.save_steps == 0):
+                self.save_checkpoint(keep=mark)
+                saved = self.global_step
         if self.pbar is not None:
             self.pbar.close()
             self.pbar = None
-        if not cfg.save_steps or self.global_step % cfg.save_steps:
+        if saved != self.global_step:
             self.save_checkpoint()
         self.rows.save(os.path.join(cfg.output_dir, ROWS_DIR))
         if self.rank == 0:
@@ -471,7 +476,8 @@ class Trainer:
                    config=cfg.model_dump(), resume="allow")
 
     # ------------------------------------------------------------------ checkpoints
-    def save_checkpoint(self):
+    def save_checkpoint(self, keep=None):
+        """checkpoint-N (resumable, rotated); `keep` = an epoch mark: also its engram in kept/ for good."""
         cfg = self.cfg
         folder = os.path.join(cfg.output_dir, f"checkpoint-{self.global_step}")
         self.rows.save(os.path.join(folder, ROWS_DIR), os.path.join(folder, ROWS_OPTIM_DIR))
@@ -484,6 +490,11 @@ class Trainer:
             with open(os.path.join(folder, STATE_FILE), "w") as f:
                 json.dump({"global_step": self.global_step, "epoch": self.epoch, "step_in_epoch": self.step_in_epoch,
                            "total_steps": self.total_steps, "trainer": "micro_engram.train"}, f, indent=2)
+            fsync_tree(folder)  # on disk before an older checkpoint is deleted (power loss)
+            if keep is not None:
+                d = keep_checkpoint(folder, cfg.output_dir, keep, self.global_step,
+                                    RESUME_ONLY + (ROWS_OPTIM_DIR, DENSE_FILE))
+                _log0(f"[micro_engram] kept for good (no optimizer state): {d}")
             self._rotate()
         dist.barrier()
         _log0(f"[micro_engram] saved {folder}")

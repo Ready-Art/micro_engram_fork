@@ -1,0 +1,96 @@
+# The owner's Axolotl-style config (2026-12-19), as micro_engram.nemochonk.train takes it:
+#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+#   torchrun --nproc-per-node 6 -m micro_engram.nemochonk.train configs/nemochonk_animus_axolotl_style.yaml
+# Not Axolotl: no transformers class exists for NemoChonk, so there is no decoder layer to give FSDP2.
+# The trainer byte-shards the frozen base itself; the Axolotl-only keys below (4-bit, FSDP, plugins,
+# kernels) are accepted and listed in one warning. lora_target_modules / train_embeddings / lm_head are refused.
+# activation_offloading is OFF unless set (as in Axolotl); fsdp_config.offload_params does not turn it on.
+# If 8192 OOMs: activation_offloading: true + activation_offload_keep: 20 (half the block inputs stay on the GPU).
+# export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+# export NCCL_P2P_LEVEL=SYS
+# export TORCH_CPP_LOG_LEVEL=ERROR
+
+base_model: /mnt/oiseauxai1data1/modelweights/NemoChonk-Nano-95B-A7B-Preview
+trust_remote_code: false
+auto_resume_from_checkpoints: true
+reasoning_effort: low
+
+datasets:
+  - path: /home/som1tokmynam/LLM/model_training/axolotl/data/combined.jsonl
+    type: chat_template
+    roles_to_train: [assistant]
+    message_property_mappings:
+      role: role
+      content: value
+      reasoning_content: reasoning_content
+    roles:
+      user: ["human", "user"]
+      assistant: ["gpt", "assistant"]
+      system: ["system"]
+
+sequence_len: 8192
+sample_packing: true
+pad_to_sequence_len: true
+dataset_num_proc: 24
+
+dataset_prepared_path: /mnt/oiseauxai1data1/training/prepared_datasets/Nenochonk-95B-Animus-V18.0
+output_dir: /mnt/oiseauxai1data1/training/lora/Nenochonk-95B-Animus-V18.0-Qlora
+train_on_inputs: false
+
+load_in_4bit: true
+bnb_config_kwargs:
+  bnb_4bit_quant_type: nf4
+  bnb_4bit_use_double_quant: true
+  bnb_4bit_quant_storage: bfloat16
+
+adapter: qlora
+lora_r: 128
+lora_alpha: 128
+lora_dropout: 0.0
+peft_use_rslora: true
+qlora_sharded_model_loading: true
+lora_groups: [attn, gdp, gdp_gates, shared_experts, dense_mlp, latent]
+
+gradient_accumulation_steps: 3
+micro_batch_size: 1
+max_steps: 5
+lr_scheduler: constant_with_warmup
+warmup_ratio: 0.05
+learning_rate: 4e-5
+max_grad_norm: 2.0
+qlora_port_lr_epoch_decay: 0.5
+qlora_port_average_tokens_across_devices: true
+qlora_port_vocab_parallel_head: true
+lora_mlp_kernel: false
+lora_qkv_kernel: false
+lora_o_kernel: false
+
+bf16: auto
+tf32: true
+optimizer: adamw_torch_fused
+weight_decay: 0.0
+save_safetensors: true
+torch_compile: false
+save_steps: 3
+save_total_limit: 15
+eval_strategy: "no"
+logging_steps: 1
+profile_step: 3
+
+gradient_checkpointing: true
+attn_implementation: flash_attention_2
+
+plugins:
+  - micro_engram.axolotl_port.plugin.QLoRAPortPlugin
+strict: false
+
+fsdp_version: 2
+fsdp_config:
+  offload_params: true
+  cpu_ram_efficient_loading: true
+  auto_wrap_policy: TRANSFORMER_BASED_WRAP
+  transformer_layer_cls_to_wrap: LlamaDecoderLayer
+  state_dict_type: SHARDED_STATE_DICT
+  reshard_after_forward: true
+
+seed: 3489

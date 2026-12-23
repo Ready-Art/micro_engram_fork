@@ -127,6 +127,8 @@ class TrainConfig(MicroEngramArgs):
     # --- checkpoints / logging ---
     save_steps: Optional[int] = None
     save_total_limit: Optional[int] = None
+    keep_every_epochs: Optional[float] = None         # 0.2: at every 20% of an epoch also keep the engram for good
+                                                      # in output_dir/kept/ (no optimizer state; never rotated)
     auto_resume_from_checkpoints: bool = True
     resume_from_checkpoint: Optional[str] = None
     logging_steps: int = 1
@@ -143,6 +145,8 @@ class TrainConfig(MicroEngramArgs):
                              "(per-layer non-reentrant checkpointing, as Axolotl's hf implementation)")
         if self.micro_engram_dense_lr is not None and self.micro_engram_dense_lr <= 0:
             raise ValueError("micro_engram_dense_lr must be > 0 (freeze an engram with micro_engram_frozen instead)")
+        if self.keep_every_epochs is not None and self.keep_every_epochs <= 0:
+            raise ValueError("keep_every_epochs must be > 0 (0.2 = every 20% of an epoch)")
         if self.liger_rope:
             raise ValueError("liger_rope: Gemma 4 RoPE is already fused with the q/k norms (fused_attn_kernel)")
         kw = self.gradient_checkpointing_kwargs or {}

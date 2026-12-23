@@ -290,6 +290,39 @@ def test_loss_normalization():
           not patches.token_normalized_loss(fake_trainer(Other()))["after"])
 
 
+# ----------------------------------------------------------------------------- 3b. LR x factor per epoch
+def test_lr_epoch_decay():
+    from micro_engram.runconfig import epoch_step_scheduler as ref_sched
+
+    def lrs(make, steps):
+        p = torch.nn.Parameter(torch.zeros(1))
+        opt = torch.optim.SGD([p], lr=2e-5)
+        s = make(opt)
+        out = []
+        for _ in range(steps):
+            out.append(opt.param_groups[0]["lr"])
+            opt.step()
+            s.step()
+        return out, s, opt
+
+    total, warm = 4458, 223  # this run: 1486 steps per epoch x 3, 5% warmup
+    got, s, opt = lrs(lambda o: patches.epoch_step_scheduler(o, total, warm, 3, 0.5), total)
+    ref, _, _ = lrs(lambda o: ref_sched(o, total, warm, 3, 0.5), total)
+    check("LR per-epoch decay: identical to micro_engram.train's schedule at every step", got == ref)
+    check("LR per-epoch decay: warmup, then 2e-5 / 1e-5 / 5e-6 per epoch",
+          got[0] == 0 and abs(got[warm] - 2e-5) < 1e-12 and abs(got[1485] - 2e-5) < 1e-12
+          and abs(got[1486] - 1e-5) < 1e-12 and abs(got[2972] - 5e-6) < 1e-12, (got[warm], got[1486], got[2972]))
+    # resume: a fresh scheduler loaded from the state dict continues at the same LR
+    state = s.state_dict()
+    p = torch.nn.Parameter(torch.zeros(1))
+    opt2 = torch.optim.SGD([p], lr=2e-5)
+    s2 = patches.epoch_step_scheduler(opt2, total, warm, 3, 0.5)
+    s2.load_state_dict(state)
+    opt2.param_groups[0]["lr"] = s2.get_last_lr()[0]
+    check("LR per-epoch decay: resumed scheduler continues at the same LR", opt2.param_groups[0]["lr"] == opt.param_groups[0]["lr"],
+          (opt2.param_groups[0]["lr"], opt.param_groups[0]["lr"]))
+
+
 # ----------------------------------------------------------------------------- 4. profiler
 def test_profiler():
     from transformers import TrainerCallback
@@ -309,19 +342,169 @@ def test_profiler():
 
 # ----------------------------------------------------------------------------- 5. fail fast
 def test_fail_fast():
-    code = ("import sys; sys.path.insert(0, %r); from micro_engram.axolotl_port import patches; "
-            "assert patches.install_fail_fast(); raise RuntimeError('boom')") % ROOT
-    env = {**os.environ, "WORLD_SIZE": "2", "RANK": "1"}
-    p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
-    check("fail fast: exit code 1 with the traceback and rank", p.returncode == 1 and "rank 1 FAILED" in p.stderr
+    # logging goes to stdout here, like a launcher that only shows the workers' log records
+    # a forked worker (like a DataLoader worker) that would outlive os._exit and keep the GPU memory
+    code = ("import sys, os, time, logging, multiprocessing as mp; sys.path.insert(0, %r); "
+            "logging.basicConfig(stream=sys.stdout)\n"
+            "from micro_engram.axolotl_port import patches\n"
+            "def work(): time.sleep(60)\n"
+            "if __name__ == '__main__':\n"
+            "    w = mp.get_context('fork').Process(target=work); w.start()\n"
+            "    open(os.environ['QLORA_PORT_FAIL_DIR'] + '/worker.pid', 'w').write(str(w.pid))\n"
+            "    assert patches.install_fail_fast(); raise RuntimeError('boom')\n") % ROOT
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, "WORLD_SIZE": "2", "RANK": "1", "QLORA_PORT_FAIL_DIR": d}
+        script = os.path.join(d, "fail.py")
+        open(script, "w").write(code)
+        p = subprocess.run([sys.executable, script], env=env, capture_output=True, text=True, timeout=120)
+        path = os.path.join(d, "qlora_port_rank1.err")
+        written = open(path).read() if os.path.exists(path) else ""
+        wpid = int(open(os.path.join(d, "worker.pid")).read())
+    import time
+
+    def alive(pid):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    for _ in range(20):
+        if not alive(wpid):
+            break
+        time.sleep(0.1)
+    check("fail fast: the rank's forked workers are killed too (they'd keep its GPU memory)", not alive(wpid), wpid)
+    check("fail fast: exit code 1 with the traceback and rank on stderr", p.returncode == 1 and "rank 1 FAILED" in p.stderr
           and "RuntimeError: boom" in p.stderr, (p.returncode, p.stderr[-500:]))
+    check("fail fast: the traceback also goes through logging (seen when raw stderr isn't)",
+          "rank 1 FAILED" in p.stdout and "RuntimeError: boom" in p.stdout, p.stdout[-500:])
+    check("fail fast: and to <QLORA_PORT_FAIL_DIR>/qlora_port_rank1.err", "RuntimeError: boom" in written, written[-300:])
     check("fail fast: off in a single-process run", not patches.install_fail_fast())
 
 
+# ----------------------------------------------------------------------------- keep_every_epochs
+def test_keep_every_epochs():
+    """A real HF Trainer (what Axolotl runs), any model: marks kept without optimizer state, rotation of
+    checkpoint-N untouched, and a resumed run neither misses nor repeats a mark."""
+    from transformers import LlamaConfig, LlamaForCausalLM, Trainer, TrainerCallback, TrainingArguments
+
+    from micro_engram.keep import hf_callback, milestone
+
+    torch.manual_seed(0)
+    model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+                                         num_attention_heads=2, num_key_value_heads=2))
+    data = [{"input_ids": torch.arange(8) % 32, "labels": torch.arange(8) % 32} for _ in range(20)]  # 10 steps / epoch
+    with tempfile.TemporaryDirectory() as d:
+        def run(max_steps, resume=None):
+            args = TrainingArguments(output_dir=d, per_device_train_batch_size=2, max_steps=max_steps, save_steps=3,
+                                     save_strategy="steps", save_total_limit=2, report_to=[], logging_steps=50,
+                                     use_cpu=True, disable_tqdm=True)
+            Trainer(model=model, args=args, train_dataset=data,
+                    callbacks=[hf_callback(0.5, TrainerCallback)]).train(resume_from_checkpoint=resume)
+
+        run(12)
+        first = sorted(os.listdir(os.path.join(d, "kept")))
+        run(20, resume=os.path.join(d, "checkpoint-12"))
+        kept = sorted(os.listdir(os.path.join(d, "kept")))
+        ckpts = sorted(int(c.split("-")[1]) for c in os.listdir(d) if c.startswith("checkpoint-"))
+        want = [f"epoch-{e}-step-{n}" for e, n in (("0.50", 5), ("1.00", 10), ("1.50", 15), ("2.00", 20))]
+        check("keep_every_epochs: every mark kept, across a resume", first == want[:2] and kept == want, (first, kept))
+        check("keep_every_epochs: save_total_limit still rotates checkpoint-N", len(ckpts) == 2 and ckpts[-1] == 20, ckpts)
+        files = sorted(os.listdir(os.path.join(d, "kept", want[0])))
+        full = sorted(os.listdir(os.path.join(d, f"checkpoint-{ckpts[-1]}")))
+        check("keep_every_epochs: kept copies have the model, not the resume files", "model.safetensors" in files
+              and "optimizer.pt" in full and set(full) - set(files) ==
+              {f for f in full if f.startswith(("optimizer", "scheduler", "rng_state", "trainer_state"))}, (files, full))
+        LlamaForCausalLM.from_pretrained(os.path.join(d, "kept", want[0]))  # loads although checkpoint-5 is gone
+    for n in (1475, 1650, 1647, 7):
+        got = [i for i in range(1, 2 * n + 1) if milestone(0.2, (i - 1) / n, i / n) is not None]
+        check(f"keep_every_epochs: 10 marks in 2 epochs of {n} steps", len(got) == 10 and n in got and 2 * n in got, got)
+
+
+def test_decay_real_epochs():
+    """qlora_port_lr_epoch_decay in a real HF Trainer: the LR drops where the data's epochs end, whatever
+    max_steps / num_epochs say."""
+    from transformers import LlamaConfig, LlamaForCausalLM, Trainer, TrainerCallback, TrainingArguments
+
+    base = types.ModuleType("axolotl.integrations.base")
+    base.BasePlugin = object
+    stubs = {"axolotl": types.ModuleType("axolotl"), "axolotl.integrations": types.ModuleType("axolotl.integrations"),
+             "axolotl.integrations.base": base}
+    missing = {k: v for k, v in stubs.items() if k not in sys.modules}
+    sys.modules.update(missing)
+    try:
+        from micro_engram.axolotl_port.plugin import QLoRAPortPlugin
+    finally:
+        for k in missing:
+            sys.modules.pop(k, None)
+    plugin = QLoRAPortPlugin()
+    model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+                                         num_attention_heads=2, num_key_value_heads=2))
+    data = [{"input_ids": torch.arange(8) % 32, "labels": torch.arange(8) % 32} for _ in range(21)]  # 11 batches
+
+    class T(Trainer):  # Axolotl's trainer asks the plugins for the scheduler here
+        def create_scheduler(self, num_training_steps, optimizer=None):
+            self.lr_scheduler = plugin.create_lr_scheduler(cfg, self, optimizer or self.optimizer, num_training_steps)
+            return self.lr_scheduler
+
+    def run(d, resume=None, **kw):
+        seen = {}
+
+        class Rec(TrainerCallback):
+            def on_step_begin(self, args, state, control, optimizer=None, **k):
+                seen[state.global_step] = optimizer.param_groups[0]["lr"]
+
+        args = TrainingArguments(output_dir=d, per_device_train_batch_size=2, gradient_accumulation_steps=2,
+                                 learning_rate=1e-3, warmup_steps=2, report_to=[], use_cpu=True, disable_tqdm=True,
+                                 save_steps=8, **kw)
+        tr = T(model=model, args=args, train_dataset=data, callbacks=[Rec()])
+        plugin.post_trainer_create({**cfg, "qlora_port_token_loss": False}, tr)
+        tr.train(resume_from_checkpoint=resume)
+        return seen
+
+    with tempfile.TemporaryDirectory() as d:  # 11 batches, 2 per step: 6 steps per epoch
+        want = {s: 1e-3 * (s / 2 if s < 2 else 0.5 ** (s // 6)) for s in range(15)}
+        cfg = {"qlora_port_lr_epoch_decay": 0.5, "max_steps": 15, "num_epochs": 1}
+        same = lambda got, w: got.keys() == w.keys() and all(abs(got[s] - w[s]) < 1e-12 for s in w)  # noqa: E731
+        got = run(d, max_steps=15, num_train_epochs=1)
+        check("LR decay in the HF Trainer: max_steps set, num_epochs wrong: drops at the real epochs", same(got, want), got)
+        got = run(d, resume=os.path.join(d, "checkpoint-8"), max_steps=15, num_train_epochs=1)
+        check("LR decay in the HF Trainer: same LRs after a resume", same(got, {s: want[s] for s in range(8, 15)}), got)
+        cfg = {"qlora_port_lr_epoch_decay": 0.5, "num_epochs": 2}
+        got = run(d, num_train_epochs=2)
+        check("LR decay in the HF Trainer: num_epochs only, as before", same(got, {s: want[s] for s in range(12)}), got)
+
+
+def test_keep_plugin():
+    """The plugin adds the callback for any model, from the key as written in the YAML."""
+    from micro_engram.axolotl_port.args import QLoRAPortArgs
+
+    base = types.ModuleType("axolotl.integrations.base")
+    base.BasePlugin = object
+    stubs = {"axolotl": types.ModuleType("axolotl"), "axolotl.integrations": types.ModuleType("axolotl.integrations"),
+             "axolotl.integrations.base": base}
+    missing = {k: v for k, v in stubs.items() if k not in sys.modules}
+    sys.modules.update(missing)
+    try:
+        from micro_engram.axolotl_port.plugin import QLoRAPortPlugin
+        tr = types.SimpleNamespace(args=types.SimpleNamespace(output_dir="out"), model=None)
+        on = QLoRAPortPlugin().add_callbacks_post_trainer(QLoRAPortArgs(keep_every_epochs=0.2).model_dump(), tr)
+        off = QLoRAPortPlugin().add_callbacks_post_trainer(QLoRAPortArgs().model_dump(), tr)
+    finally:
+        for k in missing:
+            sys.modules.pop(k, None)
+    check("keep_every_epochs: the plugin adds the callback only when set",
+          [type(c).__name__ for c in on] == ["KeepEveryEpochs"] and off == [], (on, off))
+
+
 if __name__ == "__main__":
+    test_decay_real_epochs()
+    test_keep_every_epochs()
+    test_keep_plugin()
     test_collator()
     test_global_layers()
     test_loss_normalization()
+    test_lr_epoch_decay()
     test_profiler()
     test_fail_fast()
     print(f"\n{'ALL PASSED' if not FAIL else f'{len(FAIL)} FAILED: {FAIL}'}")

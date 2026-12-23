@@ -354,9 +354,16 @@ def worker_full(rank, world, port, root, model_dir, data):
     """A whole run through Trainer.train(): checkpoints, rotation, final output."""
     _init(rank, world, port)
     cfg = base_cfg(root, model_dir, data, os.path.join(root, "run_full"), save_steps=2, save_total_limit=2,
-                   num_epochs=2, lr_scheduler="cosine", warmup_ratio=0.2, profile_step=2)
+                   num_epochs=2, lr_scheduler="cosine", warmup_ratio=0.2, profile_step=2, keep_every_epochs=0.5)
     t = _trainer(cfg)
     t.train()
+    n = t.plan.steps_per_epoch(0)
+    t = _trainer({**cfg, "output_dir": os.path.join(root, "run_decay"), "max_steps": 3 * n + 1, "num_epochs": 1,
+                  "micro_engram_lr_epoch_decay": 0.5, "warmup_ratio": None, "warmup_steps": 1})
+    if rank == 0:
+        f = t.scheduler.lr_lambdas[0]
+        with open(os.path.join(root, "decay.json"), "w") as fh:
+            json.dump([n, [f(s) for s in range(3 * n + 1)]], fh)
     dist.destroy_process_group()
 
 
@@ -396,11 +403,23 @@ def main():
               abs(r0["meta_loss"] - r0["loss"]) < 1e-4, f"{r0['meta_loss']} vs {r0['loss']}")
 
         mp.spawn(worker_full, args=(world, 29640, root, model_dir, data), nprocs=world)
+        n, fs = json.load(open(os.path.join(root, "decay.json")))
+        check("LR per-epoch decay with max_steps (num_epochs wrong): drops at the data's real epochs", n > 1 and
+              fs[1:] == [0.5 ** (s // n) for s in range(1, 3 * n + 1)], (n, fs))
         out = os.path.join(root, "run_full")
         ckpts = sorted(d for d in os.listdir(out) if d.startswith("checkpoint-"))
         check("save_total_limit keeps the newest checkpoints", len(ckpts) == 2, ckpts)
         from micro_engram.weights import engram_specs, load_engram_weights
 
+        kept = sorted(os.listdir(os.path.join(out, "kept")))
+        names = sorted(os.listdir(os.path.join(out, "kept", kept[0]))) if kept else []
+        kconf = os.path.join(out, "kept", kept[0], "micro_engram_config.json") if kept else ""
+        kspecs = engram_specs(json.load(open(kconf)), kconf) if kept else []
+        ksd = [load_engram_weights(x["weights"], layer=x["layer"]) for x in kspecs]
+        check("keep_every_epochs: 4 marks in 2 epochs; kept engrams load, without optimizer state",
+              [k.split("-step-")[0] for k in kept] == ["epoch-0.50", "epoch-1.00", "epoch-1.50", "epoch-2.00"]
+              and not any("optim" in n or n == "trainer_state.json" for n in names)
+              and len(ksd) == 2 and all(sd["tables.0.weight"].shape[0] == 97 for sd in ksd), (kept, names))
         conf_path = os.path.join(out, "micro_engram_config.json")
         with open(conf_path) as f:
             specs = engram_specs(json.load(f), conf_path)
