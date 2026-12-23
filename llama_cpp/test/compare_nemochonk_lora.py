@@ -63,7 +63,8 @@ json.dump({"format": "micro_engram.nemochonk.lora", "lora_groups": list(GROUPS),
 base_gguf, lora_gguf = os.path.join(root, "base.gguf"), os.path.join(root, "lora.gguf")
 r = subprocess.run([PY, os.path.join(LC, "convert_hf_to_gguf.py"), rel, "--mistral-format", "--no-mtp", "--outtype", "f32", "--outfile", base_gguf], capture_output=True, text=True)
 assert r.returncode == 0, r.stderr[-1500:]
-r = subprocess.run([PY, os.path.join(REPO, "nemochonk_lora_to_gguf.py"), "--llama-cpp", LC, "--base", rel, "--adapter", ad, "--outfile", lora_gguf, "--outtype", "f32"], capture_output=True, text=True)
+r = subprocess.run([PY, os.path.join(REPO, "nemochonk_lora_to_gguf.py"), "--llama-cpp", LC, "--base", rel, "--adapter", ad, "--outfile", lora_gguf, "--outtype", "f32",
+                    "--expert-outtype", os.environ.get("EXPERT_OUTTYPE", "q8_0")], capture_output=True, text=True)
 print(r.stdout.strip()[-400:]); assert r.returncode == 0, r.stderr[-2500:]
 toks = torch.randint(1000, 262144, (24,), generator=g); toks[0] = 1
 def drv(lora_file=None):

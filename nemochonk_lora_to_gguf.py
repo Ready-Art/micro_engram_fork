@@ -12,6 +12,13 @@ Tensor names and the GDP row reordering (wk / wv / w_beta) come from llama.cpp's
 class (the same names and order as the base GGUF), as convert_lora_to_gguf.py does for HF models.
 Trunk and expert scales differ (alpha / r or alpha / sqrt(r) per group): each is folded into B and the
 adapter's alpha is 0, so llama.cpp applies B A x as is (scale 1, or --lora-scaled's).
+
+Expert adapters are written as Q8_0 with the rank zero-padded to a multiple of 32 (--expert-outtype). As
+BF16 / F16 at rank 16 they miss every fast CUDA path for MUL_MAT_ID (MMF wants rows % 32 == 0 and
+columns % 64 == 0): each of the 4 products per MoE layer then synchronizes with the CPU, sorts the expert
+ids there and multiplies one expert at a time, and CUDA graphs are off for the whole model
+(ggml-cuda/mm.cu, ggml_cuda_mul_mat_id_needs_sync). Q8_0 takes the MMVQ / MMQ kernels, like the MXFP4
+experts. Same VRAM as BF16 unpadded (2 x the rank, half the bytes).
 """
 import argparse
 import json
@@ -29,6 +36,8 @@ def main():
     ap.add_argument("--adapter", required=True, help="checkpoint-N folder or the run's output_dir")
     ap.add_argument("--outfile", required=True)
     ap.add_argument("--outtype", choices=("f16", "bf16", "f32"), default="f16")
+    ap.add_argument("--expert-outtype", choices=("q8_0", "same"), default="q8_0",
+                    help="q8_0: fast on CUDA (see above); same: --outtype, unpadded (exact with f32, slow)")
     args = ap.parse_args()
 
     lc = Path(args.llama_cpp).expanduser()
@@ -79,6 +88,12 @@ def main():
             arr = t.view(torch.uint16).numpy() if out_np == torch.bfloat16 else t.numpy()
             self.gguf_writer.add_tensor(name, arr, raw_dtype=qtype)
 
+        def _put_expert(self, name, t):
+            if args.expert_outtype == "same":
+                return self._put(name, t)
+            q8 = gguf.GGMLQuantizationType.Q8_0
+            self.gguf_writer.add_tensor(name, gguf.quants.quantize(t.contiguous().numpy(), q8), raw_dtype=q8)
+
         def prepare_tensors(self):
             n = 0
             for k in sorted(sd):
@@ -102,10 +117,16 @@ def main():
                 for kind, A, B in ((T.FFN_UP_EXP, sd[pre + "lora_A1"], sd[pre + "lora_B1"]),
                                    (T.FFN_DOWN_EXP, sd[pre + "lora_A2"], sd[pre + "lora_B2"])):
                     dest = self.format_tensor_name(kind, b)
-                    self._put(dest + ".lora_a", A.float())                 # [E, r, in]  -> ne {in, r, E}
-                    self._put(dest + ".lora_b", B.float() * expert_scale)  # [E, out, r] -> ne {r, out, E}
+                    A, B = A.float(), B.float() * expert_scale
+                    pad = -A.shape[1] % 32 if args.expert_outtype == "q8_0" else 0
+                    if pad:  # zero rows of A / columns of B: the same product
+                        A = torch.nn.functional.pad(A, (0, 0, 0, pad))
+                        B = torch.nn.functional.pad(B, (0, pad))
+                    self._put_expert(dest + ".lora_a", A)  # [E, r, in]  -> ne {in, r, E}
+                    self._put_expert(dest + ".lora_b", B)  # [E, out, r] -> ne {r, out, E}
                     ne += 1
-            print(f"{n} trunk tensors and {ne} expert stacks written")
+            print(f"{n} trunk tensors ({args.outtype}) and {ne} expert stacks "
+                  f"({args.outtype if args.expert_outtype == 'same' else 'q8_0, rank padded to a multiple of 32'}) written")
 
     m = Adapter(Path(args.base), gguf.LlamaFileType.MOSTLY_F16, Path(args.outfile))
     m.write()
